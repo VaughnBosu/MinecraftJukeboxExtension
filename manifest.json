@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "The Jukebox – Minecraft Music Player",
-  "version": "2026.10.3",
+  "version": "2026.11.16",
   "description": "Get a Minecraft Jukebox in your browser!",
   "permissions": [
       "offscreen",
@@ -25,7 +25,8 @@
       "128": "assets/icon/jukebox.png"
   },
   "background": {
-    "service_worker": "src/background/index.js"
+    "service_worker": "src/background/index.js",
+    "type": "module"
   },
   "web_accessible_resources": [
     {

@@ -1,4 +1,5 @@
 (() => {
+    const shared = globalThis.MinecraftJukeboxShared;
     const catalog = globalThis.MinecraftJukeboxCatalog;
     const assets = globalThis.MinecraftJukeboxAssets;
     const player = globalThis.MinecraftJukeboxPlayer;
@@ -116,6 +117,7 @@
                     width: screen.availWidth, height: screen.availHeight
                 } });
                 if (!result?.ok) throw new Error('Unable to open player');
+                shared.track('player_window_opened');
             } catch (error) {
                 assets.setAssetsStatus('Could not open the player window. Please try again.', 'error');
             } finally {
@@ -128,6 +130,7 @@
     }
 
     function initialize() {
+        shared.track('popup_opened', { view: isPlayerWindow ? 'window' : 'popup' });
         dom.discsContainer.replaceChildren(...catalog.getPopupDiscs().map(createDiscButton));
         const popupResize = globalThis.MinecraftJukeboxResize.initialize({ scaleSelect: dom.scaleSelect, isPlayerWindow });
 

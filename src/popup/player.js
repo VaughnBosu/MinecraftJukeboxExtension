@@ -230,6 +230,8 @@
             });
         });
 
+        shared.track('disc_played', { disc: 'the_jukebox', source: 'stream', queued: queueOnly });
+
         if (queueOnly) {
             state.assets.setAssetsStatus(`Queued ${payloads.length} tracks from The Jukebox.`, 'success', {
                 autoClear: true,
@@ -254,6 +256,7 @@
             if (allowRetry) {
                 enqueuePendingDiscAction({ discId, queueOnly });
                 if (!expectLocalLibrary) {
+                    shared.track('disc_unavailable', { disc: discId, reason: 'needs_assets' });
                     state.assets.setAssetsStatus(state.assets.withAssetsHint(queueOnly
                         ? 'Upload your Minecraft assets to add this disc.'
                         : 'Upload your Minecraft assets to play this disc.'), 'warning');
@@ -269,13 +272,20 @@
                     enqueuePendingDiscAction({ discId, queueOnly });
                 }
             } else if (canStreamImmediately) {
+                shared.track('disc_unavailable', { disc: discId, reason: 'stream_unavailable' });
                 state.assets.setAssetsStatus('Streaming isn’t available for this track. Upload your Minecraft assets to play it.', 'warning');
             } else if (!state.assets.hasDiscLibrary()) {
+                shared.track('disc_unavailable', { disc: discId, reason: 'needs_assets' });
                 state.assets.setAssetsStatus(state.assets.withAssetsHint(queueOnly
                     ? 'Choose your Minecraft assets folder before adding discs.'
                     : 'Choose your Minecraft assets folder to play discs.'), 'warning');
             } else {
-                state.assets.setAssetsStatus(`No local audio found for "${discId}".`, 'error');
+                // The disc is missing from every uploaded index or its file
+                // never saved, usually because the newest Minecraft version
+                // the player has launched predates it.
+                shared.track('disc_unavailable', { disc: discId, reason: 'not_in_library' });
+                const label = document.querySelector(`.disc[data-disc-id="${CSS.escape(discId)}"]`)?.dataset.discLabel || discId;
+                state.assets.setAssetsStatus(`No local audio found for "${label}". Launch the latest Minecraft version once, then choose your assets folder again.`, 'error');
             }
             return;
         }
@@ -285,6 +295,7 @@
         if (entry.streamFallbacks?.length) payload.streamFallbacks = entry.streamFallbacks;
         if (entry.isStream) payload.isStream = true;
         sendMessage(payload);
+        shared.track('disc_played', { disc: discId, source: entry.isStream ? 'stream' : 'local', queued: queueOnly });
     }
 
     function handleQueueListClick(event) {
@@ -314,6 +325,7 @@
         if (!discId) return;
 
         if (disc.classList.contains('disabled')) {
+            shared.track('disc_unavailable', { disc: discId, reason: 'needs_assets' });
             state.assets.openDiscHelpPage();
             return;
         }

@@ -1,4 +1,5 @@
 (() => {
+    const shared = globalThis.MinecraftJukeboxShared;
     const catalog = globalThis.MinecraftJukeboxCatalog;
     const assets = globalThis.MinecraftJukeboxAssets;
     const PAGE_SIZE = 8;
@@ -9,6 +10,7 @@
 
     function selectTrack(track, queueOnly) {
         const { discId, assetKey, objectUrl, isStream } = track;
+        shared.track('song_played', { track: track.title, album: track.album, queued: queueOnly });
 
         assets.setAssetsStatus(queueOnly ? `Added ${track.title} to the queue.` : '', queueOnly ? 'success' : null, {
             autoClear: queueOnly

@@ -6,7 +6,8 @@
         sanitizeTrackList,
         clampVolume,
         isRemoteSource,
-        sendMessageSafe
+        sendMessageSafe,
+        track
     } = shared;
 
     const DEFAULT_VOLUME = 1;
@@ -134,6 +135,7 @@
             source = bg.blobAssetLibrary.has(assetKey) ? null : objectUrl;
         } else {
             console.error(`[MinecraftJukebox] No audio source found for ${discId}`);
+            track('playback_failed', { track: discId, source: 'local', reason: 'no_audio_source' });
             bg.notifyAssetsIssue(`Unable to load audio for ${discId}.`, { level: 'error', discId });
             return false;
         }
@@ -356,7 +358,15 @@
             bg.consecutiveStreamErrors += 1;
 
             const current = bg.playbackState.currentTrack;
-            if (current && isRemoteSource(current.objectUrl)) {
+            const isStream = Boolean(current && isRemoteSource(current.objectUrl));
+            track('playback_failed', {
+                track: current?.discId || 'unknown',
+                source: isStream ? 'stream' : 'local',
+                reason: 'audio_error',
+                has_fallback: Boolean(isStream && current.streamFallbacks?.length)
+            });
+
+            if (isStream) {
                 const remaining = current.streamFallbacks ? current.streamFallbacks.slice() : [];
 
                 if (remaining.length) {

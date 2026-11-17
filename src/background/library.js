@@ -15,8 +15,6 @@
 
     bg.discIndex = new Map();
     bg.blobAssetLibrary = new Map();
-    bg.expectedBlobKeys = new Set();
-    bg.blobLibraryReadyResolve = null;
 
     let blobDbPromise = null;
 
@@ -100,19 +98,6 @@
         }
     };
 
-    bg.beginBlobUploadWait = function beginBlobUploadWait() {
-        bg.blobLibraryReady = new Promise(resolve => {
-            bg.blobLibraryReadyResolve = resolve;
-        });
-    };
-
-    bg.finishBlobUploadWait = function finishBlobUploadWait() {
-        if (bg.blobLibraryReadyResolve) {
-            bg.blobLibraryReadyResolve();
-            bg.blobLibraryReadyResolve = null;
-        }
-    };
-
     bg.hasDiscLibrary = function hasDiscLibrary() {
         return bg.blobAssetLibrary.size > 0;
     };
@@ -150,19 +135,17 @@
     bg.handleUploadedIndex = async function handleUploadedIndex(message) {
         const discIndex = Array.isArray(message.assets?.discIndex) ? message.assets.discIndex : [];
 
-        bg.blobAssetLibrary.clear();
-        bg.expectedBlobKeys = new Set(discIndex
-            .filter(entry => Array.isArray(entry) && entry.length)
-            .map(entry => String(entry[0])));
+        // A worker woken by this upload may still be loading the previous
+        // library. Let that finish first so it cannot refill the cleared map.
+        // Playback never waits on the upload itself: if the popup closes
+        // mid-upload, the discs saved so far stay usable instead of every
+        // later play request waiting for blobs that will never arrive.
+        await bg.blobLibraryReady.catch(() => {});
 
-        bg.beginBlobUploadWait();
+        bg.blobAssetLibrary.clear();
         await bg.clearBlobStore();
 
         bg.setDiscLibrary(discIndex);
-
-        if (bg.expectedBlobKeys.size === 0) {
-            bg.finishBlobUploadWait();
-        }
 
         return { ok: true };
     };
@@ -184,30 +167,19 @@
             return { ok: false };
         }
 
-        bg.blobAssetLibrary.set(key, blob);
-        bg.expectedBlobKeys.delete(key);
-
+        // Offscreen playback reads the stored copy, so only list the disc once
+        // it is actually saved.
         await bg.storeSingleBlobEntry(key, blob);
-
-        if (bg.expectedBlobKeys.size === 0) {
-            bg.finishBlobUploadWait();
-        }
+        bg.blobAssetLibrary.set(key, blob);
 
         return { ok: true };
     };
 
-    bg.handleUploadComplete = async function handleUploadComplete(message) {
-        const keys = Array.isArray(message.keys) ? message.keys : [];
-        for (const key of keys) {
-            bg.expectedBlobKeys.delete(String(key));
+    bg.handleUploadComplete = async function handleUploadComplete() {
+        const missingKeys = Array.from(bg.discIndex.keys()).filter(key => !bg.blobAssetLibrary.has(key));
+        if (missingKeys.length) {
+            console.warn('[MinecraftJukebox] Missing uploaded disc blobs for keys:', missingKeys);
         }
-
-        if (bg.expectedBlobKeys.size > 0) {
-            console.warn('[MinecraftJukebox] Missing uploaded disc blobs for keys:', Array.from(bg.expectedBlobKeys));
-            bg.expectedBlobKeys.clear();
-        }
-
-        bg.finishBlobUploadWait();
 
         return { completed: true };
     };
@@ -217,9 +189,12 @@
             return { assets: null };
         }
 
+        // Only report discs whose audio was actually saved. If the popup closed
+        // mid-upload, the index lists discs that have no blob, and offering them
+        // as playable leads to "Unable to load audio" on every click.
         return {
             assets: {
-                discIndex: Array.from(bg.discIndex.entries()),
+                discIndex: Array.from(bg.discIndex.entries()).filter(([key]) => bg.blobAssetLibrary.has(key)),
                 hasBlobLibrary: bg.blobAssetLibrary.size > 0
             }
         };

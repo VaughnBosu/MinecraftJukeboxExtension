@@ -2,7 +2,9 @@
     const shared = globalThis.MinecraftJukeboxShared;
     const catalog = globalThis.MinecraftJukeboxCatalog;
 
-    const ASSET_RECORD_PATTERN = /^minecraft\/sounds\/records\/([^/]+)\.ogg$/;
+    // Modern indexes use minecraft/sounds/records/<disc>.ogg. Older legacy and
+    // pre-1.6 indexes drop the namespace and sometimes the sounds/ folder.
+    const ASSET_RECORD_PATTERN = /^(?:minecraft\/)?(?:sounds\/)?records\/([^/]+)\.ogg$/;
     const STATUS_VARIANTS = ['error', 'success', 'warning'];
 
     const PLATFORM = ['mac', 'win', 'linux']
@@ -75,6 +77,12 @@
         });
     }
 
+    function hasMissingLocalOnlyDiscs() {
+        if (!state.discHashIndex.size) return false;
+        return catalog.getPopupDiscs().some(({ discId }) => !catalog.canDiscStreamWithoutLibrary(discId)
+            && !state.discHashIndex.has(shared.toAssetKey(discId)));
+    }
+
     function refreshAssetsControlsLock() {
         const hasReadyLocalAudio = state.isDiscLibraryReady && state.discHashIndex.size > 0;
 
@@ -86,7 +94,10 @@
             state.assetsControlsLocked = state.backgroundLibraryStatus === 'unknown';
         }
 
-        const shouldHide = state.assetsControlsLocked || state.hasPersistedDiscLibrary;
+        // Keep the button while any disc still has no audio, so a partial or
+        // outdated upload can be redone (the status messages ask for that).
+        const shouldHide = state.assetsControlsLocked
+            || (state.hasPersistedDiscLibrary && !hasMissingLocalOnlyDiscs());
         state.dom.selectAssetsBtn.hidden = shouldHide;
         state.dom.assetsInfoBtn.hidden = shouldHide;
         updateDiscAvailabilityIndicators();
@@ -155,18 +166,21 @@
         });
     }
 
-    function pickLatestIndexFile(files) {
-        let latest = null;
+    // Every Minecraft version the player has launched leaves its own index.
+    // The most recently modified one is often an old version (1.8.9 for PvP,
+    // an old modpack), which lacks newer discs, so all of them are read.
+    function collectIndexFiles(files) {
+        const indexes = [];
         for (const file of files) {
             const path = normalizeRelativePath(file.webkitRelativePath || file.name);
-            if (!path.startsWith('indexes/') || !path.endsWith('.json')) continue;
-            if (!latest
-                || file.lastModified > latest.file.lastModified
-                || (file.lastModified === latest.file.lastModified && path > latest.path)) {
-                latest = { file, path };
+            if (path.startsWith('indexes/') && path.endsWith('.json')) {
+                indexes.push({ file, path });
             }
         }
-        return latest;
+        // Most recently written first. It only decides which copy wins when a
+        // disc's audio differs between versions and both files are on disk.
+        return indexes.sort((a, b) => (b.file.lastModified - a.file.lastModified)
+            || (a.path < b.path ? 1 : a.path > b.path ? -1 : 0));
     }
 
     function collectObjectFiles(files) {
@@ -182,9 +196,7 @@
 
     function extractDiscEntriesFromIndex(indexData) {
         const objects = indexData?.objects;
-        if (!objects || typeof objects !== 'object') {
-            throw new Error('The selected assets index did not contain an objects map.');
-        }
+        if (!objects || typeof objects !== 'object') return [];
 
         const discs = [];
         for (const [assetPath, meta] of Object.entries(objects)) {
@@ -193,12 +205,48 @@
             if (typeof meta?.hash !== 'string' || meta.hash.length < 6) continue;
             discs.push({ assetKey: match[1], hash: meta.hash });
         }
+        return discs;
+    }
 
-        if (!discs.length) {
-            throw new Error('No music discs were found in the selected assets index.');
+    function objectPathForHash(hash) {
+        return `objects/${hash.slice(0, 2)}/${hash}`;
+    }
+
+    // Merges the discs of every parsed index (newest index first). Each disc
+    // uses the first hash whose object file was actually selected, so a disc
+    // listed only in an older index, or missing from the newest one's
+    // downloads, still resolves.
+    // Outcomes caused by the chosen folder rather than a bug. The code is
+    // reported to analytics as the upload result.
+    function folderProblem(message, code, details = {}) {
+        return Object.assign(new Error(message), { code }, details);
+    }
+
+    function resolveDiscEntriesFromIndexes(indexDataList, objectFileMap) {
+        const candidates = new Map();
+        for (const indexData of indexDataList) {
+            for (const { assetKey, hash } of extractDiscEntriesFromIndex(indexData)) {
+                if (!candidates.has(assetKey)) candidates.set(assetKey, []);
+                const hashes = candidates.get(assetKey);
+                if (!hashes.includes(hash)) hashes.push(hash);
+            }
         }
 
-        return discs;
+        if (!candidates.size) {
+            throw folderProblem('No music discs were found in the selected assets indexes.', 'no_discs_in_index');
+        }
+
+        const resolved = [];
+        const missing = [];
+        for (const [assetKey, hashes] of candidates) {
+            const hash = hashes.find(candidate => objectFileMap.has(objectPathForHash(candidate)));
+            if (hash) {
+                resolved.push({ assetKey, hash, file: objectFileMap.get(objectPathForHash(hash)) });
+            } else {
+                missing.push(assetKey);
+            }
+        }
+        return { resolved, missing };
     }
 
     function runtimeSendMessage(payload) {
@@ -247,26 +295,21 @@
         return { savedCount: uploadedKeys.length, failedCount: blobEntries.size - uploadedKeys.length };
     }
 
-    async function buildDiscLibraryFromFiles(discs, objectFileMap) {
+    async function buildDiscLibraryFromFiles(indexDataList, objectFileMap) {
         const newHashIndex = new Map();
         const newObjectUrls = new Map();
         const blobEntries = new Map();
-        let missingCount = 0;
+        const { resolved, missing } = resolveDiscEntriesFromIndexes(indexDataList, objectFileMap);
+        const missingCount = missing.length;
 
-        for (const { assetKey, hash } of discs) {
-            const file = objectFileMap.get(`objects/${hash.slice(0, 2)}/${hash}`);
-            if (!file) {
-                missingCount += 1;
-                continue;
-            }
-
+        for (const { assetKey, hash, file } of resolved) {
             newHashIndex.set(assetKey, hash);
             newObjectUrls.set(assetKey, URL.createObjectURL(file));
             blobEntries.set(assetKey, file);
         }
 
         if (!newObjectUrls.size) {
-            throw new Error('Unable to resolve any music discs from the selected assets.');
+            throw folderProblem('Unable to resolve any music discs from the selected assets.', 'no_disc_files', { missingDiscs: missing });
         }
 
         releaseDiscObjectUrls();
@@ -275,7 +318,7 @@
         markDiscLibraryReady(true);
 
         const { savedCount, failedCount } = await sendUploadedAssetsToBackground(newHashIndex, blobEntries);
-        return { loadedCount: newHashIndex.size, missingCount, savedCount, failedCount };
+        return { loadedCount: newHashIndex.size, missingCount, missingDiscs: missing, savedCount, failedCount };
     }
 
     function resolveDiscEntry(discId, { allowStreaming = true } = {}) {
@@ -302,6 +345,10 @@
         state.dom.selectAssetsBtn.disabled = true;
         markDiscLibraryReady(false);
 
+        // One analytics event per attempt, sent from finally, so every exit
+        // path reports how far the upload got.
+        const report = { result: 'error' };
+
         try {
             let statusMessage = withHint('Choose your Minecraft assets folder to unlock every classic disc.', FOLDER_HINTS[PLATFORM]);
             const hiddenTip = HIDDEN_TIPS[PLATFORM];
@@ -312,47 +359,81 @@
 
             const files = await waitForDirectoryUploadSelection(state.dom.assetsDirectoryInput);
             if (!files.length) {
+                report.result = 'cancelled';
                 setAssetsStatus('Selection cancelled.', 'warning');
                 return;
             }
 
+            report.files_selected = files.length;
+            // Sent on its own so uploads abandoned midway (popup closed) still
+            // show up as started without a matching assets_upload.
+            shared.track('assets_upload_started', { files_selected: files.length });
+
             setAssetsStatus('Preparing discs…', 'warning');
-            const latestIndex = pickLatestIndexFile(files);
-            if (!latestIndex) {
+            const indexFiles = collectIndexFiles(files);
+            report.indexes = indexFiles.length;
+            if (!indexFiles.length) {
+                report.result = 'no_index';
                 setAssetsStatus('No assets index JSON files were found in the selected folder.', 'error');
                 return;
             }
 
-            let parsed;
-            try {
-                parsed = JSON.parse(await latestIndex.file.text());
-            } catch (error) {
+            const parsedIndexes = [];
+            for (const { file } of indexFiles) {
+                try {
+                    parsedIndexes.push(JSON.parse(await file.text()));
+                } catch (error) {
+                    /* skip unreadable or partial indexes; others may still work */
+                }
+            }
+            if (!parsedIndexes.length) {
+                report.result = 'bad_index';
                 setAssetsStatus('Failed to parse the selected assets index JSON.', 'error');
                 return;
             }
 
-            setAssetsStatus('Saving discs…', 'warning');
-            const results = await buildDiscLibraryFromFiles(extractDiscEntriesFromIndex(parsed), collectObjectFiles(files));
+            setAssetsStatus('Saving discs… Keep this window open until it finishes.', 'warning');
+            const results = await buildDiscLibraryFromFiles(parsedIndexes, collectObjectFiles(files));
+            Object.assign(report, {
+                discs_loaded: results.loadedCount,
+                discs_missing: results.missingCount,
+                discs_saved: results.savedCount,
+                discs_failed: results.failedCount,
+                local_discs_missing: hasMissingLocalOnlyDiscs()
+            });
+            if (results.missingDiscs.length) report.missing_discs = results.missingDiscs.join(',');
 
             if (results.missingCount) {
+                report.result = 'tracks_missing';
                 setAssetsStatus(results.loadedCount > 0 ? 'Loaded discs, but some tracks are missing.' : 'Couldn’t load those discs. Please try again.', 'warning');
             } else if (!results.savedCount) {
+                report.result = 'not_saved';
                 setAssetsStatus('Discs ready now, but upload again to save them.', 'warning');
             } else if (results.failedCount) {
+                report.result = 'partial_save';
                 setAssetsStatus(`Saved ${results.savedCount} discs, but ${results.failedCount} couldn’t be saved. Upload again to retry.`, 'warning');
             } else {
+                report.result = 'success';
                 setAssetsStatus('Disc upload successful.', 'success', { autoClear: true, clearDelay: 6000 });
             }
         } catch (error) {
             if (error?.name === 'AbortError') {
+                report.result = 'cancelled';
                 setAssetsStatus('No folder was picked. Try again when you’re ready.', 'warning');
             } else {
+                if (error?.code) {
+                    report.result = error.code;
+                    if (error.missingDiscs?.length) report.missing_discs = error.missingDiscs.join(',');
+                } else {
+                    shared.captureError(error, { context: 'assets_upload' });
+                }
                 console.error('Failed to upload assets directory', error);
                 setAssetsStatus(error?.message || 'Failed to upload assets directory.', 'error');
             }
         } finally {
             state.isLoadingAssets = false;
             state.dom.selectAssetsBtn.disabled = false;
+            shared.track('assets_upload', report);
         }
     }
 

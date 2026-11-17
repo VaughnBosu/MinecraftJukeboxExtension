@@ -140,8 +140,42 @@
         return list.map(sanitizeTrack).filter(Boolean);
     }
 
+    // Moderok runs once, in the background worker. Pages forward their events
+    // and errors there, so every event shares one install id and config.
+    function track(name, properties = {}) {
+        if (globalThis.Moderok) {
+            globalThis.Moderok.track(name, properties);
+        } else {
+            sendMessageSafe({ type: 'analyticsTrack', name, properties });
+        }
+    }
+
+    function captureError(error, properties = {}) {
+        if (globalThis.Moderok) {
+            globalThis.Moderok.captureError(error, properties);
+            return;
+        }
+
+        const details = error instanceof Error
+            ? { name: error.name, message: error.message, stack: error.stack }
+            : { name: 'Error', message: String(error) };
+        sendMessageSafe({ type: 'analyticsError', error: details, properties });
+    }
+
+    if (typeof window !== 'undefined') {
+        const page = location.pathname.split('/').pop().replace(/\.html$/, '');
+        window.addEventListener('error', event => {
+            captureError(event.error || new Error(event.message), { context: 'uncaught', page });
+        });
+        window.addEventListener('unhandledrejection', event => {
+            captureError(event.reason, { context: 'unhandled_rejection', page });
+        });
+    }
+
     Object.assign(shared, {
         BLOB_STORE_NAME,
+        track,
+        captureError,
         toAssetKey,
         isRemoteSource,
         clampVolume,

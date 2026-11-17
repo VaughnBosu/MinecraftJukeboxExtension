@@ -74,7 +74,10 @@ async function launchExtension(options = {}) {
         headless: process.env.PW_HEADFUL === '1' ? false : true,
         args: [
             `--disable-extensions-except=${EXTENSION_PATH}`,
-            `--load-extension=${EXTENSION_PATH}`
+            `--load-extension=${EXTENSION_PATH}`,
+            // Keep test runs out of production analytics. Events still queue
+            // locally, where the analytics test reads them.
+            '--host-resolver-rules=MAP api.moderok.dev ~NOTFOUND'
         ]
     });
 
