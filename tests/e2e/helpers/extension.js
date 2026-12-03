@@ -6,6 +6,12 @@ const { chromium, expect } = require('@playwright/test');
 
 const EXTENSION_PATH = path.resolve(__dirname, '../../..');
 
+const BROWSER_OPTIONS = {
+    channel: 'chromium',
+    executablePath: process.env.PW_CHROMIUM_EXECUTABLE || undefined,
+    headless: process.env.PW_HEADFUL !== '1'
+};
+
 // A real, silent PCM stream keeps playback/seek tests independent of third-party
 // availability while still exercising Chromium's audio decoder and offscreen page.
 function createAudioFixture() {
@@ -30,20 +36,35 @@ function createAudioFixture() {
 const AUDIO_FIXTURE = createAudioFixture();
 const audioFixtures = new Map();
 
+// Serves the fixture in place of every remote stream and records each request.
+// Tests add part of a stream URL to failSources (answered with an HTTP error)
+// or hangSources (headers arrive, audio never does). No CORS headers are sent,
+// so playback must not depend on them.
 async function getAudioFixture(userDataDir) {
     if (audioFixtures.has(userDataDir)) return audioFixtures.get(userDataDir);
 
-    const fixture = { failSources: new Set(), requests: [] };
+    const fixture = { failSources: new Set(), hangSources: new Set(), requests: [] };
+    const matches = (parts, source) => Array.from(parts).some(part => source.includes(part));
     fixture.server = http.createServer((request, response) => {
         const source = new URL(request.url, 'http://localhost').searchParams.get('source') || '';
-        const failed = Array.from(fixture.failSources).some(part => source.includes(part));
+        const failed = matches(fixture.failSources, source);
         fixture.requests.push({ source, failed });
-        response.writeHead(failed ? 503 : 200, {
-            'access-control-allow-origin': '*',
-            'content-type': failed ? 'text/plain' : 'audio/wav',
-            'content-length': failed ? 0 : AUDIO_FIXTURE.length
-        });
-        response.end(failed ? undefined : AUDIO_FIXTURE);
+        if (failed) {
+            response.writeHead(503, { 'content-type': 'text/plain' });
+            response.end();
+        } else if (matches(fixture.hangSources, source)) {
+            response.writeHead(200, { 'content-type': 'audio/wav' });
+            response.flushHeaders();
+        } else {
+            // Answers range requests, as the real hosts do, so seeking works.
+            const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range || '');
+            const start = range ? Number(range[1]) : 0;
+            const end = range && range[2] ? Math.min(Number(range[2]), AUDIO_FIXTURE.length - 1) : AUDIO_FIXTURE.length - 1;
+            const headers = { 'content-type': 'audio/wav', 'accept-ranges': 'bytes', 'content-length': end - start + 1 };
+            if (range) headers['content-range'] = `bytes ${start}-${end}/${AUDIO_FIXTURE.length}`;
+            response.writeHead(range ? 206 : 200, headers);
+            response.end(AUDIO_FIXTURE.subarray(start, end + 1));
+        }
     });
     await new Promise((resolve, reject) => {
         fixture.server.once('error', reject);
@@ -54,24 +75,13 @@ async function getAudioFixture(userDataDir) {
     return fixture;
 }
 
-async function waitForServiceWorker(context) {
-    const existingWorker = context.serviceWorkers()[0];
-    if (existingWorker) {
-        return existingWorker;
-    }
-
-    return context.waitForEvent('serviceworker');
-}
-
 async function launchExtension(options = {}) {
     const userDataDir = options.userDataDir
         || await fs.mkdtemp(path.join(os.tmpdir(), 'minecraft-jukebox-pw-'));
 
     const context = await chromium.launchPersistentContext(userDataDir, {
-        channel: 'chromium',
-        executablePath: process.env.PW_CHROMIUM_EXECUTABLE || undefined,
+        ...BROWSER_OPTIONS,
         viewport: options.viewport,
-        headless: process.env.PW_HEADFUL === '1' ? false : true,
         args: [
             `--disable-extensions-except=${EXTENSION_PATH}`,
             `--load-extension=${EXTENSION_PATH}`,
@@ -106,15 +116,10 @@ async function launchExtension(options = {}) {
         }, audioFixture.url);
     }
 
-    const serviceWorker = await waitForServiceWorker(context);
+    const serviceWorker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
     const extensionId = new URL(serviceWorker.url()).host;
 
-    return {
-        context,
-        extensionId,
-        userDataDir,
-        audioFixture
-    };
+    return { context, extensionId, userDataDir, audioFixture };
 }
 
 async function closeExtension({ context, userDataDir }) {
@@ -130,68 +135,57 @@ async function closeExtension({ context, userDataDir }) {
     await fs.rm(userDataDir, { recursive: true, force: true });
 }
 
-async function openPopupPage(context, extensionId, { initScripts = [] } = {}) {
+async function openPopupPage(context, extensionId) {
     const page = await context.newPage();
-
-    for (const script of initScripts) {
-        await page.addInitScript(script);
-    }
-
     await page.goto(`chrome-extension://${extensionId}/src/popup/popup.html`);
-    await page.waitForSelector('.hero-disc');
     return page;
 }
 
-async function readStorage(page, keys) {
-    return page.evaluate(storageKeys => new Promise(resolve => {
-        chrome.storage.local.get(storageKeys, resolve);
-    }), keys);
+function readStorage(page, keys) {
+    return page.evaluate(storageKeys => chrome.storage.local.get(storageKeys), keys);
 }
 
-async function getQueueTitles(page) {
+// A disc's stream sources from the catalog, in the order the player tries them.
+function getDiscSources(page, discId) {
+    return page.evaluate(id => globalThis.MinecraftJukeboxCatalog.getPopupDiscs()
+        .find(disc => disc.discId === id).streamSources, discId);
+}
+
+async function expandDiscMenu(page) {
+    const toggle = page.locator('#disc-menu-toggle');
+    if (await toggle.getAttribute('aria-expanded') !== 'true') {
+        await toggle.click();
+    }
+    await expect(page.locator('#disc-menu-panel')).toBeVisible();
+}
+
+function getQueueTitles(page) {
     return page.locator('.queue-item-title').allTextContents();
 }
 
-async function getProgressValue(page) {
+function getProgressValue(page) {
     return page.locator('#progress-bar').evaluate(element => Number(element.value));
 }
 
 async function waitForNowPlaying(page, expectedText) {
-    await expect.poll(async () => {
-        return page.locator('#now-playing').textContent();
-    }).toContain(expectedText);
-}
-
-async function waitForQueueLength(page, minimumLength) {
-    await expect.poll(async () => {
-        return page.locator('.queue-item').count();
-    }).toBeGreaterThanOrEqual(minimumLength);
+    await expect(page.locator('#now-playing')).toContainText(expectedText);
 }
 
 async function waitForProgressToAdvance(page, { minimumDelta = 0.5, timeout = 20_000 } = {}) {
     const startValue = await getProgressValue(page);
-    await expect.poll(async () => {
-        return getProgressValue(page);
-    }, { timeout }).toBeGreaterThan(startValue + minimumDelta);
-}
-
-async function setRangeValue(page, selector, value) {
-    await page.locator(selector).evaluate((element, nextValue) => {
-        element.value = String(nextValue);
-        element.dispatchEvent(new Event('input', { bubbles: true }));
-        element.dispatchEvent(new Event('change', { bubbles: true }));
-    }, value);
+    await expect.poll(() => getProgressValue(page), { timeout }).toBeGreaterThan(startValue + minimumDelta);
 }
 
 module.exports = {
+    BROWSER_OPTIONS,
     closeExtension,
+    expandDiscMenu,
+    getDiscSources,
     getProgressValue,
     getQueueTitles,
     launchExtension,
     openPopupPage,
     readStorage,
-    setRangeValue,
     waitForNowPlaying,
-    waitForProgressToAdvance,
-    waitForQueueLength
+    waitForProgressToAdvance
 };

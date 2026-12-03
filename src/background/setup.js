@@ -1,12 +1,11 @@
 // Loaded first by index.js so Moderok initializes in the worker's first
 // synchronous run, in time to see install and update events.
 //
-// The worker stays a classic script on purpose. Switching it to an ES module
-// left Chrome running the old and new workers side by side when updating
-// from 2026.10.3, and the extension stopped answering messages. The SDK only
-// ships ESM and CommonJS builds, so load the CommonJS one through a minimal
-// module shim. src/vendor/moderok.cjs.js is @moderok/sdk 1.0.1's
-// dist/moderok.cjs, unmodified.
+// The worker must stay a classic script: as an ES module worker, an extension
+// update can leave the old and new workers running side by side, with
+// messages going unanswered. The SDK ships only ESM and CommonJS builds, so
+// the CommonJS one is loaded through a minimal `module` shim.
+// src/vendor/moderok.cjs.js is @moderok/sdk 1.0.1's dist/moderok.cjs, unmodified.
 globalThis.module = { exports: {} };
 importScripts('/src/vendor/moderok.cjs.js');
 globalThis.Moderok = globalThis.module.exports.Moderok;

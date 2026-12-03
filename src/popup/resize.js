@@ -1,3 +1,6 @@
+// A grip in the toolbar popup's bottom-left corner sets a custom popup size.
+// Chrome sizes the popup to fit the body, so the size is set on the body.
+// Choosing a size preset clears it. The player window is resized by its frame.
 (() => {
     const SIZE_KEY = 'popupSize';
 
@@ -6,7 +9,6 @@
 
         const body = document.body;
         const grip = document.createElement('button');
-        grip.id = 'popup-resize-handle';
         grip.className = 'popup-resize-handle';
         grip.type = 'button';
         grip.setAttribute('aria-label', 'Resize popup');
@@ -43,13 +45,9 @@
             return clampSize({ width, height });
         }
 
-        function announceSize() {
-            announcement.textContent = `Popup size: ${customSize.width} by ${customSize.height} pixels.`;
-        }
-
         function persistSize() {
             chrome.storage.local.set({ [SIZE_KEY]: customSize }).catch(() => {});
-            announceSize();
+            announcement.textContent = `Popup size: ${customSize.width} by ${customSize.height} pixels.`;
         }
 
         function applySize(size) {

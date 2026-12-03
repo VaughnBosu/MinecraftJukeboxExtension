@@ -1,6 +1,7 @@
 const { test, expect } = require('@playwright/test');
 const {
     closeExtension,
+    expandDiscMenu,
     getQueueTitles,
     launchExtension,
     openPopupPage,
@@ -19,6 +20,14 @@ async function openPlayer(page, screen) {
 async function getPlayerWindows(page) {
     // Each test owns a fresh browser profile; its only popup windows are players.
     return page.evaluate(() => chrome.windows.getAll({ windowTypes: ['popup'] }));
+}
+
+// Suspends the background worker the way Chrome does when it is idle.
+async function stopServiceWorker(context, page) {
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('ServiceWorker.enable');
+    await cdp.send('ServiceWorker.stopAllWorkers');
+    await cdp.detach();
 }
 
 test.describe('Player window', () => {
@@ -46,18 +55,15 @@ test.describe('Player window', () => {
             expect(focused[0].state).toBe('normal');
             expect(focused[0].focused).toBe(true);
 
-            const cdp = await extension.context.newCDPSession(page);
-            await cdp.send('ServiceWorker.enable');
-            await cdp.send('ServiceWorker.stopAllWorkers');
+            await stopServiceWorker(extension.context, page);
             expect(await openPlayer(page)).toEqual({ ok: true, windowId: first.id });
 
             // A restored window may lack a saved session ID. Find it by its own
             // extension URL without asking for access to users' browsing tabs.
             await page.evaluate(() => chrome.storage.session.remove('playerWindowId'));
-            await cdp.send('ServiceWorker.stopAllWorkers');
+            await stopServiceWorker(extension.context, page);
             expect(await openPlayer(page)).toEqual({ ok: true, windowId: first.id });
             expect(await getPlayerWindows(page)).toHaveLength(1);
-            await cdp.detach();
         } finally {
             await closeExtension(extension);
         }
@@ -99,16 +105,13 @@ test.describe('Player window', () => {
                 } });
                 await chrome.storage.session.set({ playerWindowId: windowId });
             }, reopened.windowId);
-            const cdp = await extension.context.newCDPSession(page);
-            await cdp.send('ServiceWorker.enable');
-            await cdp.send('ServiceWorker.stopAllWorkers');
+            await stopServiceWorker(extension.context, page);
             expect((await openPlayer(page, display)).ok).toBe(true);
             const recovered = (await getPlayerWindows(page))[0];
             expect(recovered.width).toBe(400);
             expect(recovered.height).toBe(480);
             expect(recovered.left).toBe(display.left + display.width - 400);
             expect(recovered.top).toBe(display.top + display.height - 480);
-            await cdp.detach();
         } finally {
             await closeExtension(extension);
         }
@@ -118,7 +121,7 @@ test.describe('Player window', () => {
         const extension = await launchExtension();
         try {
             const page = await openPopupPage(extension.context, extension.extensionId);
-            await page.locator('#disc-menu-toggle').click();
+            await expandDiscMenu(page);
             await page.locator('[data-disc-id="blocks"]').click();
             await waitForNowPlaying(page, 'blocks');
             await waitForProgressToAdvance(page);
@@ -148,7 +151,7 @@ test.describe('Player window', () => {
         const extension = await launchExtension();
         try {
             const page = await openPopupPage(extension.context, extension.extensionId);
-            await page.locator('#disc-menu-toggle').click();
+            await expandDiscMenu(page);
             await page.evaluate(() => {
                 window.lastPlayingDisc = null;
                 chrome.runtime.onMessage.addListener(message => {

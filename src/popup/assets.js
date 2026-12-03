@@ -1,6 +1,8 @@
+// Use Local Minecraft Audio: reads disc audio from the user's Minecraft
+// assets folder and saves it for the background to play. Also shows the
+// popup's status line.
 (() => {
     const shared = globalThis.MinecraftJukeboxShared;
-    const catalog = globalThis.MinecraftJukeboxCatalog;
 
     // Modern indexes use minecraft/sounds/records/<disc>.ogg. Older legacy and
     // pre-1.6 indexes drop the namespace and sometimes the sounds/ folder.
@@ -21,227 +23,103 @@
         linux: 'Enable viewing hidden files (Ctrl+H) if needed.'
     };
 
-    const state = {
-        dom: null,
-        onLibraryReady: () => {},
-        assetsStatusClearTimer: null,
-        isDiscLibraryReady: false,
-        hasPersistedDiscLibrary: false,
-        assetsControlsLocked: true,
-        backgroundLibraryStatus: 'unknown',
-        discHashIndex: new Map(),
-        discObjectUrlRegistry: new Map(),
-        isLoadingAssets: false
-    };
+    const statusRow = document.querySelector('.assets-status-row');
+    const statusLabel = document.getElementById('assets-status');
+    const uploadButton = document.getElementById('select-assets-btn');
+    const folderInput = document.getElementById('assets-directory-input');
 
-    function withHint(baseMessage, hint) {
-        if (!hint) return baseMessage;
-        const trimmed = baseMessage.trimEnd();
-        return trimmed.endsWith('.')
-            ? `${trimmed.slice(0, -1)} (${hint}).`
-            : `${baseMessage} (${hint})`;
-    }
+    let statusClearTimer = null;
+    // Asset keys of the discs with saved audio. The background plays those
+    // from the saved file; every other disc streams.
+    let savedDiscs = new Set();
 
     function setAssetsStatus(message = '', variant = null, { autoClear = false, clearDelay = 4000 } = {}) {
-        const trimmedMessage = String(message ?? '').trim();
-        state.dom.assetsStatusLabel.textContent = trimmedMessage;
-        state.dom.assetsStatusLabel.classList.remove(...STATUS_VARIANTS);
-        state.dom.assetsStatusRow.classList.toggle('hidden', trimmedMessage.length === 0);
+        const text = String(message).trim();
+        statusLabel.textContent = text;
+        statusLabel.classList.remove(...STATUS_VARIANTS);
+        if (variant) statusLabel.classList.add(variant);
+        statusRow.hidden = !text;
 
-        if (variant) {
-            state.dom.assetsStatusLabel.classList.add(variant);
-        }
-
-        clearTimeout(state.assetsStatusClearTimer);
-        state.assetsStatusClearTimer = autoClear ? setTimeout(() => setAssetsStatus(), clearDelay) : null;
+        clearTimeout(statusClearTimer);
+        statusClearTimer = autoClear ? setTimeout(setAssetsStatus, clearDelay) : null;
     }
 
-    function hasExpectedLocalLibrary() {
-        return state.hasPersistedDiscLibrary
-            || state.backgroundLibraryStatus === 'present'
-            || state.discHashIndex.size > 0;
+    function hasSavedDisc(assetKey) {
+        return savedDiscs.has(assetKey);
     }
 
-    function updateDiscAvailabilityIndicators() {
-        const expectLocalLibrary = hasExpectedLocalLibrary();
-        state.dom.getDiscElements().forEach(disc => {
-            const shouldDisable = !state.isDiscLibraryReady
-                && !expectLocalLibrary
-                && !catalog.canDiscStreamWithoutLibrary(disc.dataset.discId);
-            disc.classList.toggle('disabled', shouldDisable);
-            if (shouldDisable) {
-                disc.setAttribute('aria-disabled', 'true');
-            } else {
-                disc.removeAttribute('aria-disabled');
-            }
-        });
+    // Asks the background to reload the list of discs with saved audio.
+    async function loadSavedDiscs() {
+        const response = await chrome.runtime.sendMessage({ type: 'loadSavedDiscs' }).catch(() => null);
+        savedDiscs = new Set(Array.isArray(response?.discs) ? response.discs : []);
     }
 
-    function hasMissingLocalOnlyDiscs() {
-        if (!state.discHashIndex.size) return false;
-        return catalog.getPopupDiscs().some(({ discId }) => !catalog.canDiscStreamWithoutLibrary(discId)
-            && !state.discHashIndex.has(shared.toAssetKey(discId)));
-    }
-
-    function refreshAssetsControlsLock() {
-        const hasReadyLocalAudio = state.isDiscLibraryReady && state.discHashIndex.size > 0;
-
-        if (hasReadyLocalAudio || state.backgroundLibraryStatus === 'present') {
-            state.hasPersistedDiscLibrary = true;
-            state.assetsControlsLocked = false;
-        } else {
-            state.hasPersistedDiscLibrary = false;
-            state.assetsControlsLocked = state.backgroundLibraryStatus === 'unknown';
-        }
-
-        // Keep the button while any disc still has no audio, so a partial or
-        // outdated upload can be redone (the status messages ask for that).
-        const shouldHide = state.assetsControlsLocked
-            || (state.hasPersistedDiscLibrary && !hasMissingLocalOnlyDiscs());
-        state.dom.selectAssetsBtn.hidden = shouldHide;
-        state.dom.assetsInfoBtn.hidden = shouldHide;
-        updateDiscAvailabilityIndicators();
-    }
-
-    function releaseDiscObjectUrls() {
-        for (const url of state.discObjectUrlRegistry.values()) {
-            URL.revokeObjectURL(url);
-        }
-        state.discObjectUrlRegistry.clear();
-    }
-
-    function markDiscLibraryReady(ready) {
-        state.isDiscLibraryReady = Boolean(ready);
-        if (state.isDiscLibraryReady) {
-            state.hasPersistedDiscLibrary = true;
-        } else if (state.discHashIndex.size === 0) {
-            state.hasPersistedDiscLibrary = false;
-        }
-
-        refreshAssetsControlsLock();
-        state.onLibraryReady(state.isDiscLibraryReady);
-    }
-
-    function resetDiscLibraryState() {
-        releaseDiscObjectUrls();
-        state.discHashIndex = new Map();
-        state.hasPersistedDiscLibrary = false;
-        state.backgroundLibraryStatus = 'absent';
-        markDiscLibraryReady(false);
-        setAssetsStatus();
-    }
-
-    function showDiscLibraryMissingWarning() {
-        setAssetsStatus(withHint('Local Minecraft discs not found. Choose your Minecraft assets folder again.', FOLDER_HINTS[PLATFORM]), 'warning');
-    }
-
-    function normalizeRelativePath(path) {
-        if (!path) return '';
-        const segments = String(path).replace(/^[.\\/]+/, '').replace(/\\/g, '/').split('/').filter(Boolean);
-        const targetIndex = segments.findIndex(segment => {
-            const lower = segment.toLowerCase();
-            return lower === 'indexes' || lower === 'objects';
-        });
-        return targetIndex > 0 ? segments.slice(targetIndex).join('/') : segments.join('/');
-    }
-
-    function waitForDirectoryUploadSelection(input) {
-        return new Promise((resolve, reject) => {
-            const handleChange = () => {
-                input.removeEventListener('cancel', handleCancel);
-                const files = Array.from(input.files);
-                input.value = '';
+    // Resolves with the files in the chosen folder, or none if the picker was
+    // dismissed.
+    function pickFolder() {
+        return new Promise(resolve => {
+            const finish = () => {
+                folderInput.removeEventListener('change', finish);
+                folderInput.removeEventListener('cancel', finish);
+                const files = Array.from(folderInput.files);
+                folderInput.value = '';
                 resolve(files);
             };
-
-            const handleCancel = () => {
-                input.removeEventListener('change', handleChange);
-                input.value = '';
-                reject(new DOMException('Selection cancelled.', 'AbortError'));
-            };
-
-            input.addEventListener('change', handleChange, { once: true });
-            input.addEventListener('cancel', handleCancel, { once: true });
-            input.click();
+            folderInput.addEventListener('change', finish);
+            folderInput.addEventListener('cancel', finish);
+            folderInput.click();
         });
     }
 
-    // Every Minecraft version the player has launched leaves its own index.
-    // The most recently modified one is often an old version (1.8.9 for PvP,
-    // an old modpack), which lacks newer discs, so all of them are read.
-    function collectIndexFiles(files) {
-        const indexes = [];
-        for (const file of files) {
-            const path = normalizeRelativePath(file.webkitRelativePath || file.name);
-            if (path.startsWith('indexes/') && path.endsWith('.json')) {
-                indexes.push({ file, path });
-            }
-        }
-        // Most recently written first. It only decides which copy wins when a
-        // disc's audio differs between versions and both files are on disk.
-        return indexes.sort((a, b) => (b.file.lastModified - a.file.lastModified)
-            || (a.path < b.path ? 1 : a.path > b.path ? -1 : 0));
+    // Trims a selected file's path to start at indexes/ or objects/, so it
+    // does not matter which folder above them (assets or .minecraft) was picked.
+    function normalizeRelativePath(path) {
+        const segments = String(path).replace(/^[.\\/]+/, '').replace(/\\/g, '/').split('/').filter(Boolean);
+        const start = segments.findIndex(segment => ['indexes', 'objects'].includes(segment.toLowerCase()));
+        return segments.slice(Math.max(start, 0)).join('/');
     }
 
-    function collectObjectFiles(files) {
+    function collectAssetFiles(files) {
+        const indexFiles = [];
         const objectFiles = new Map();
         for (const file of files) {
             const path = normalizeRelativePath(file.webkitRelativePath || file.name);
-            if (path.startsWith('objects/')) {
+            if (path.startsWith('indexes/') && path.endsWith('.json')) {
+                indexFiles.push({ file, path });
+            } else if (path.startsWith('objects/')) {
                 objectFiles.set(path, file);
             }
         }
-        return objectFiles;
+
+        // Most recently written first. It only decides which copy wins when a
+        // disc's audio differs between versions and both files are on disk.
+        indexFiles.sort((a, b) => (b.file.lastModified - a.file.lastModified)
+            || (a.path < b.path ? 1 : a.path > b.path ? -1 : 0));
+        return { indexFiles: indexFiles.map(({ file }) => file), objectFiles };
     }
 
-    function extractDiscEntriesFromIndex(indexData) {
-        const objects = indexData?.objects;
-        if (!objects || typeof objects !== 'object') return [];
-
-        const discs = [];
-        for (const [assetPath, meta] of Object.entries(objects)) {
-            const match = ASSET_RECORD_PATTERN.exec(assetPath);
-            if (!match) continue;
-            if (typeof meta?.hash !== 'string' || meta.hash.length < 6) continue;
-            discs.push({ assetKey: match[1], hash: meta.hash });
-        }
-        return discs;
-    }
-
-    function objectPathForHash(hash) {
-        return `objects/${hash.slice(0, 2)}/${hash}`;
-    }
-
-    // Merges the discs of every parsed index (newest index first). Each disc
-    // uses the first hash whose object file was actually selected, so a disc
-    // listed only in an older index, or missing from the newest one's
-    // downloads, still resolves.
-    // Outcomes caused by the chosen folder rather than a bug. The code is
-    // reported to analytics as the upload result.
-    function folderProblem(message, code, details = {}) {
-        return Object.assign(new Error(message), { code }, details);
-    }
-
-    function resolveDiscEntriesFromIndexes(indexDataList, objectFileMap) {
-        const candidates = new Map();
-        for (const indexData of indexDataList) {
-            for (const { assetKey, hash } of extractDiscEntriesFromIndex(indexData)) {
-                if (!candidates.has(assetKey)) candidates.set(assetKey, []);
-                const hashes = candidates.get(assetKey);
-                if (!hashes.includes(hash)) hashes.push(hash);
+    // Every Minecraft version the user has launched leaves its own index.
+    // The most recently launched one is often an old version (1.8.9 for PvP,
+    // an old modpack) that lacks newer discs, so all of them are read. Each
+    // disc uses the first of its hashes, newest index first, whose object
+    // file was selected.
+    function resolveDiscs(indexes, objectFiles) {
+        const hashesByDisc = new Map();
+        for (const index of indexes) {
+            for (const [assetPath, meta] of Object.entries(index?.objects || {})) {
+                const assetKey = ASSET_RECORD_PATTERN.exec(assetPath)?.[1];
+                if (!assetKey || typeof meta?.hash !== 'string' || meta.hash.length < 6) continue;
+                if (!hashesByDisc.has(assetKey)) hashesByDisc.set(assetKey, []);
+                hashesByDisc.get(assetKey).push(meta.hash);
             }
-        }
-
-        if (!candidates.size) {
-            throw folderProblem('No music discs were found in the selected assets indexes.', 'no_discs_in_index');
         }
 
         const resolved = [];
         const missing = [];
-        for (const [assetKey, hashes] of candidates) {
-            const hash = hashes.find(candidate => objectFileMap.has(objectPathForHash(candidate)));
-            if (hash) {
-                resolved.push({ assetKey, hash, file: objectFileMap.get(objectPathForHash(hash)) });
+        for (const [assetKey, hashes] of hashesByDisc) {
+            const file = hashes.map(hash => objectFiles.get(`objects/${hash.slice(0, 2)}/${hash}`)).find(Boolean);
+            if (file) {
+                resolved.push({ assetKey, file });
             } else {
                 missing.push(assetKey);
             }
@@ -249,118 +127,40 @@
         return { resolved, missing };
     }
 
-    function runtimeSendMessage(payload) {
-        return new Promise(resolve => {
-            chrome.runtime.sendMessage(payload, response => {
-                if (chrome.runtime.lastError) {
-                    console.warn('Failed to send message to background:', chrome.runtime.lastError.message);
-                    resolve({ ok: false, response: null });
-                    return;
-                }
-                resolve({ ok: true, response });
-            });
-        });
-    }
+    // Replaces the discs of any earlier upload. Each disc is saved on its own
+    // and plays from its saved file right away, so an upload cut short (the
+    // popup closed midway) keeps the discs saved so far. Returns how many
+    // discs were saved.
+    async function saveDiscs(discs) {
+        await shared.withBlobStore('readwrite', store => store.clear()).catch(() => {});
+        await loadSavedDiscs();
 
-    async function sendBlobFile(key, file) {
-        const base64Data = await shared.blobToBase64(file);
-        if (!base64Data) return false;
-        const { ok, response } = await runtimeSendMessage({
-            type: 'minecraftAssetBlob',
-            key,
-            base64Data,
-            mimeType: file.type || 'audio/ogg'
-        });
-        return ok && response?.ok === true;
-    }
-
-    async function sendUploadedAssetsToBackground(discIndex, blobEntries) {
-        const indexMessage = await runtimeSendMessage({
-            type: 'minecraftAssetsUploadedIndex',
-            assets: { discIndex: Array.from(discIndex.entries()) }
-        });
-
-        if (!indexMessage.ok || indexMessage.response?.ok !== true) {
-            return { savedCount: 0, failedCount: blobEntries.size };
-        }
-
-        const uploadedKeys = [];
-        for (const [key, file] of blobEntries) {
-            if (await sendBlobFile(key, file)) {
-                uploadedKeys.push(key);
+        let savedCount = 0;
+        for (const { assetKey, file } of discs) {
+            // Minecraft's sounds are Ogg Vorbis; the hash-named files carry no type.
+            const blob = new Blob([file], { type: 'audio/ogg' });
+            const saved = await shared.withBlobStore('readwrite', store => store.put({ key: assetKey, blob }))
+                .then(() => true, () => false);
+            if (saved) {
+                savedCount += 1;
+                await loadSavedDiscs();
             }
         }
-
-        await runtimeSendMessage({ type: 'minecraftAssetsUploadComplete', keys: uploadedKeys });
-        return { savedCount: uploadedKeys.length, failedCount: blobEntries.size - uploadedKeys.length };
+        return savedCount;
     }
 
-    async function buildDiscLibraryFromFiles(indexDataList, objectFileMap) {
-        const newHashIndex = new Map();
-        const newObjectUrls = new Map();
-        const blobEntries = new Map();
-        const { resolved, missing } = resolveDiscEntriesFromIndexes(indexDataList, objectFileMap);
-        const missingCount = missing.length;
-
-        for (const { assetKey, hash, file } of resolved) {
-            newHashIndex.set(assetKey, hash);
-            newObjectUrls.set(assetKey, URL.createObjectURL(file));
-            blobEntries.set(assetKey, file);
-        }
-
-        if (!newObjectUrls.size) {
-            throw folderProblem('Unable to resolve any music discs from the selected assets.', 'no_disc_files', { missingDiscs: missing });
-        }
-
-        releaseDiscObjectUrls();
-        state.discHashIndex = newHashIndex;
-        state.discObjectUrlRegistry = newObjectUrls;
-        markDiscLibraryReady(true);
-
-        const { savedCount, failedCount } = await sendUploadedAssetsToBackground(newHashIndex, blobEntries);
-        return { loadedCount: newHashIndex.size, missingCount, missingDiscs: missing, savedCount, failedCount };
-    }
-
-    function resolveDiscEntry(discId, { allowStreaming = true } = {}) {
-        const desiredKey = shared.toAssetKey(discId);
-        if (!desiredKey) return null;
-
-        if (state.discHashIndex.has(desiredKey)) {
-            return {
-                assetKey: desiredKey,
-                objectUrl: state.discObjectUrlRegistry.get(desiredKey) || null
-            };
-        }
-
-        if (!allowStreaming) return null;
-        const [primary, ...fallbacks] = catalog.getStreamingSources(desiredKey);
-        if (!primary) return null;
-        return { assetKey: desiredKey, objectUrl: primary, streamFallbacks: fallbacks, isStream: true };
-    }
-
-    async function handleFileUploadAssetsSelection() {
-        if (state.isLoadingAssets) return;
-
-        state.isLoadingAssets = true;
-        state.dom.selectAssetsBtn.disabled = true;
-        markDiscLibraryReady(false);
-
+    async function uploadAssetsFolder() {
+        uploadButton.disabled = true;
         // One analytics event per attempt, sent from finally, so every exit
         // path reports how far the upload got.
         const report = { result: 'error' };
 
         try {
-            let statusMessage = withHint('Choose your Minecraft assets folder to unlock every classic disc.', FOLDER_HINTS[PLATFORM]);
-            const hiddenTip = HIDDEN_TIPS[PLATFORM];
-            if (hiddenTip) {
-                statusMessage = `${statusMessage} ${hiddenTip}`;
-            }
-            setAssetsStatus(statusMessage, 'warning');
-
-            const files = await waitForDirectoryUploadSelection(state.dom.assetsDirectoryInput);
+            setAssetsStatus(`Choose your Minecraft assets folder to play discs from your own game files (${FOLDER_HINTS[PLATFORM]}). ${HIDDEN_TIPS[PLATFORM] || ''}`, 'warning');
+            const files = await pickFolder();
             if (!files.length) {
                 report.result = 'cancelled';
-                setAssetsStatus('Selection cancelled.', 'warning');
+                setAssetsStatus('No folder was picked. Try again when you’re ready.', 'warning');
                 return;
             }
 
@@ -370,7 +170,7 @@
             shared.track('assets_upload_started', { files_selected: files.length });
 
             setAssetsStatus('Preparing discs…', 'warning');
-            const indexFiles = collectIndexFiles(files);
+            const { indexFiles, objectFiles } = collectAssetFiles(files);
             report.indexes = indexFiles.length;
             if (!indexFiles.length) {
                 report.result = 'no_index';
@@ -378,136 +178,77 @@
                 return;
             }
 
-            const parsedIndexes = [];
-            for (const { file } of indexFiles) {
+            const indexes = [];
+            for (const file of indexFiles) {
                 try {
-                    parsedIndexes.push(JSON.parse(await file.text()));
+                    indexes.push(JSON.parse(await file.text()));
                 } catch (error) {
-                    /* skip unreadable or partial indexes; others may still work */
+                    // Skip unreadable or partial indexes; the others may still work.
                 }
             }
-            if (!parsedIndexes.length) {
+            if (!indexes.length) {
                 report.result = 'bad_index';
                 setAssetsStatus('Failed to parse the selected assets index JSON.', 'error');
                 return;
             }
 
-            setAssetsStatus('Saving discs… Keep this window open until it finishes.', 'warning');
-            const results = await buildDiscLibraryFromFiles(parsedIndexes, collectObjectFiles(files));
-            Object.assign(report, {
-                discs_loaded: results.loadedCount,
-                discs_missing: results.missingCount,
-                discs_saved: results.savedCount,
-                discs_failed: results.failedCount,
-                local_discs_missing: hasMissingLocalOnlyDiscs()
-            });
-            if (results.missingDiscs.length) report.missing_discs = results.missingDiscs.join(',');
+            const { resolved, missing } = resolveDiscs(indexes, objectFiles);
+            report.discs_missing = missing.length;
+            if (missing.length) report.missing_discs = missing.join(',');
+            if (!resolved.length) {
+                report.result = missing.length ? 'no_disc_files' : 'no_discs_in_index';
+                setAssetsStatus(missing.length
+                    ? 'Unable to resolve any music discs from the selected assets.'
+                    : 'No music discs were found in the selected assets indexes.', 'error');
+                return;
+            }
 
-            if (results.missingCount) {
-                report.result = 'tracks_missing';
-                setAssetsStatus(results.loadedCount > 0 ? 'Loaded discs, but some tracks are missing.' : 'Couldn’t load those discs. Please try again.', 'warning');
-            } else if (!results.savedCount) {
+            report.discs_loaded = resolved.length;
+            setAssetsStatus('Saving discs… Keep this window open until it finishes.', 'warning');
+            const savedCount = await saveDiscs(resolved);
+            const failedCount = resolved.length - savedCount;
+            report.discs_saved = savedCount;
+            report.discs_failed = failedCount;
+
+            if (!savedCount) {
                 report.result = 'not_saved';
-                setAssetsStatus('Discs ready now, but upload again to save them.', 'warning');
-            } else if (results.failedCount) {
+                setAssetsStatus('Couldn’t save your discs. They will stream instead. Upload again to retry.', 'error');
+            } else if (failedCount) {
                 report.result = 'partial_save';
-                setAssetsStatus(`Saved ${results.savedCount} discs, but ${results.failedCount} couldn’t be saved. Upload again to retry.`, 'warning');
+                setAssetsStatus(`Saved ${savedCount} discs, but ${failedCount} couldn’t be saved. Upload again to retry.`, 'warning');
+            } else if (missing.length) {
+                report.result = 'tracks_missing';
+                setAssetsStatus('Loaded discs. Any missing from your game files will stream instead.', 'warning');
             } else {
                 report.result = 'success';
                 setAssetsStatus('Disc upload successful.', 'success', { autoClear: true, clearDelay: 6000 });
             }
         } catch (error) {
-            if (error?.name === 'AbortError') {
-                report.result = 'cancelled';
-                setAssetsStatus('No folder was picked. Try again when you’re ready.', 'warning');
-            } else {
-                if (error?.code) {
-                    report.result = error.code;
-                    if (error.missingDiscs?.length) report.missing_discs = error.missingDiscs.join(',');
-                } else {
-                    shared.captureError(error, { context: 'assets_upload' });
-                }
-                console.error('Failed to upload assets directory', error);
-                setAssetsStatus(error?.message || 'Failed to upload assets directory.', 'error');
-            }
+            shared.captureError(error, { context: 'assets_upload' });
+            console.error('Failed to upload assets directory', error);
+            setAssetsStatus('Failed to upload assets directory.', 'error');
         } finally {
-            state.isLoadingAssets = false;
-            state.dom.selectAssetsBtn.disabled = false;
+            uploadButton.disabled = false;
             shared.track('assets_upload', report);
         }
     }
 
-    function hydrateDiscLibraryFromBackground(assets) {
-        if (state.discObjectUrlRegistry.size > 0 || state.isLoadingAssets) return;
-        if (!assets.hasBlobLibrary || !Array.isArray(assets.discIndex) || !assets.discIndex.length) return;
+    function initialize() {
+        uploadButton.addEventListener('click', uploadAssetsFolder);
 
-        state.discHashIndex = new Map(assets.discIndex);
-        markDiscLibraryReady(true);
-        setAssetsStatus();
-    }
-
-    function requestAssetsFromBackground() {
-        if (state.discObjectUrlRegistry.size > 0 || state.isLoadingAssets) return;
-
-        chrome.runtime.sendMessage({ type: 'requestMinecraftAssets' }, response => {
-            if (chrome.runtime.lastError) {
-                state.backgroundLibraryStatus = 'absent';
-                refreshAssetsControlsLock();
-                return;
-            }
-
-            const hadPersistedLibrary = hasExpectedLocalLibrary();
-            const assets = response?.assets;
-            if (assets && (assets.discIndex?.length || assets.hasBlobLibrary)) {
-                if (assets.discIndex?.length) {
-                    state.hasPersistedDiscLibrary = true;
-                }
-                state.backgroundLibraryStatus = 'present';
-                refreshAssetsControlsLock();
-                hydrateDiscLibraryFromBackground(assets);
-            } else {
-                state.backgroundLibraryStatus = 'absent';
-                resetDiscLibraryState();
-                if (hadPersistedLibrary) {
-                    showDiscLibraryMissingWarning();
-                }
+        // Problems the background reports, such as a track that failed to play.
+        chrome.runtime.onMessage.addListener(message => {
+            if (message?.type === 'minecraftAssetsStatus' && typeof message.message === 'string') {
+                setAssetsStatus(message.message, STATUS_VARIANTS.includes(message.level) ? message.level : 'error');
             }
         });
-    }
 
-    function openDiscHelpPage() {
-        window.open(chrome.runtime.getURL('src/pages/disc-help.html'), '_blank', 'noopener,noreferrer');
-    }
-
-    function handleRuntimeMessage(message) {
-        if (message.type === 'minecraftAssetsStatus' && typeof message.message === 'string') {
-            const variant = STATUS_VARIANTS.includes(message.level) ? message.level : 'error';
-            setAssetsStatus(message.message, variant);
-        }
-    }
-
-    function initialize({ dom, onLibraryReady }) {
-        state.dom = dom;
-        state.onLibraryReady = onLibraryReady;
-
-        setAssetsStatus();
-        refreshAssetsControlsLock();
-
-        dom.selectAssetsBtn.addEventListener('click', () => {
-            handleFileUploadAssetsSelection().catch(() => {});
-        });
+        loadSavedDiscs();
     }
 
     globalThis.MinecraftJukeboxAssets = {
         initialize,
         setAssetsStatus,
-        withAssetsHint: baseMessage => withHint(baseMessage, FOLDER_HINTS[PLATFORM]),
-        hasExpectedLocalLibrary,
-        isReady: () => state.isDiscLibraryReady,
-        hasDiscLibrary: () => state.discHashIndex.size > 0,
-        resolveDiscEntry,
-        requestAssetsFromBackground,
-        openDiscHelpPage,
-        handleRuntimeMessage
+        hasSavedDisc
     };
 })();

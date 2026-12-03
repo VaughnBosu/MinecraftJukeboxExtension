@@ -1,5 +1,5 @@
 const { test, expect } = require('@playwright/test');
-const { closeExtension, launchExtension, openPopupPage, readStorage } = require('./helpers/extension');
+const { closeExtension, expandDiscMenu, launchExtension, openPopupPage, readStorage } = require('./helpers/extension');
 
 async function bodySize(page) {
     return page.locator('body').evaluate(body => {
@@ -61,7 +61,7 @@ test('dragging the bottom-left grip uses screen movement and keeps content scrol
         await expect.poll(() => bodySize(page)).toEqual(expected);
         await expect.poll(async () => (await readStorage(page, ['popupSize'])).popupSize).toEqual(expected);
         await expect(page.locator('body')).not.toHaveClass(/popup-resizing/);
-        await page.locator('#disc-menu-toggle').click();
+        await expandDiscMenu(page);
         await page.locator('.newsletter-btn').scrollIntoViewIfNeeded();
         await expect(page.locator('.newsletter-btn')).toBeInViewport();
         await expect(grip).toBeInViewport();

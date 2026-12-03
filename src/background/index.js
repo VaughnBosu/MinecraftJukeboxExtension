@@ -1,4 +1,7 @@
-globalThis.MinecraftJukeboxBackground = globalThis.MinecraftJukeboxBackground || {};
+// The background service worker. library.js and playback.js add their
+// handlers to this namespace, and router.js, loaded last, routes runtime
+// messages to them. window.js answers openPlayerWindow on its own.
+globalThis.MinecraftJukeboxBackground = {};
 
 // setup.js must stay first: it initializes analytics before anything else runs.
 importScripts(

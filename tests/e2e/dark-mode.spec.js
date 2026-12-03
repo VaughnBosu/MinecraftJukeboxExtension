@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { test, expect, chromium } = require('@playwright/test');
+const { BROWSER_OPTIONS } = require('./helpers/extension');
 
 const extensionRoot = path.resolve(__dirname, '../..');
 const popupHtml = fs.readFileSync(path.join(extensionRoot, 'src/popup/popup.html'), 'utf8');
@@ -22,11 +23,7 @@ function artworkDocument(scale) {
 }
 
 test('automatic dark mode preserves disc artwork colors at both popup scales', async ({}, testInfo) => {
-    const browser = await chromium.launch({
-        channel: 'chromium',
-        executablePath: process.env.PW_CHROMIUM_EXECUTABLE || undefined,
-        headless: process.env.PW_HEADFUL !== '1'
-    });
+    const browser = await chromium.launch(BROWSER_OPTIONS);
 
     async function captureDiscs({ automaticDarkMode, scale }) {
         const page = await browser.newPage({ viewport: { width: 900, height: 1200 }, colorScheme: 'dark' });
@@ -37,7 +34,7 @@ test('automatic dark mode preserves disc artwork colors at both popup scales', a
             await session.send('Emulation.setAutoDarkModeOverride', { enabled: automaticDarkMode });
             await page.goto(`data:text/html,${encodeURIComponent(artworkDocument(scale))}`);
             const artwork = page.locator('#discs .disc-image');
-            await expect(artwork).toHaveCount(21);
+            await expect(artwork).toHaveCount(discImages.length);
             await artwork.evaluateAll(images => Promise.all(images.map(image => image.decode())));
             await page.mouse.move(880, 1180);
             return await page.locator('#discs').screenshot({ animations: 'disabled', scale: 'css' });

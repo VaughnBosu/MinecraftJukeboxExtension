@@ -80,8 +80,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .top-bar {
     display: flex;
     align-items: flex-start;
-    justify-content: space-between;
-    gap: calc(12px * var(--scale-factor));
     padding: calc(6px * var(--scale-factor)) calc(12px * var(--scale-factor)) 0;
 }
 
@@ -93,35 +91,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     flex-wrap: wrap;
 }
 
-.assets-btn, .sponsor-btn {
-    background-color: #2d8f2d;
-}
-
-.assets-btn:hover, .sponsor-btn:hover {
-    background-color: #39a139;
-}
-
-.assets-btn {
-    font-family: 'Minecraft';
-    font-size: calc(13px * var(--scale-factor));
-    padding: calc(6px * var(--scale-factor)) calc(10px * var(--scale-factor));
-    border: 1px solid #1a631a;
-    border-radius: calc(4px * var(--scale-factor));
-    color: #fff;
-}
-
-.assets-btn:disabled {
-    opacity: 0.65;
-    cursor: default;
-}
-
 .assets-status-row {
     padding: 0 calc(12px * var(--scale-factor)) calc(6px * var(--scale-factor));
     min-height: calc(24px * var(--scale-factor));
-}
-
-.assets-status-row.hidden {
-    display: none;
 }
 
 .assets-status {
@@ -149,14 +121,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     margin-left: auto;
 }
 
-.volume-label {
-    font-family: 'Minecraft';
-    font-size: calc(14px * var(--scale-factor));
-    display: inline-flex;
-    align-items: center;
-    gap: calc(4px * var(--scale-factor));
-}
-
 .volume-icon {
     display: inline-block;
     width: 26px;
@@ -174,6 +138,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .volume-icon.muted {
     background-image: url('/assets/images/nosoundIcon.png');
 }
+
 .sr-only {
     position: absolute;
     width: 1px;
@@ -236,11 +201,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 
 .disc-menu-toggle:hover {
     background-color: #323232;
-}
-
-.disc-menu-toggle:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
 }
 
 .toggle-icon {
@@ -355,8 +315,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     margin: 0;
     border-radius: 50%;
     cursor: pointer;
-    background-size: cover;
-    background-position: center;
     position: relative;
     flex: 0 0 auto;
     border: none;
@@ -383,11 +341,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     outline-offset: 3px;
 }
 
-.disc.disabled {
-    opacity: 0.5;
-    cursor: help;
-}
-
 .disc:hover:after {
     content: attr(data-disc-label);
     position: absolute;
@@ -411,10 +364,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     background-size: contain;
     background-position: center;
     background-repeat: no-repeat;
-    background-color: transparent;
-    border: none;
-    box-shadow: none;
-    padding: 0;
     image-rendering: pixelated;
 }
 
@@ -463,6 +412,15 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .control-btn:disabled {
     opacity: 0.5;
     cursor: default;
+}
+
+/* Must stay after .control-btn so the green beats the grey. */
+.assets-btn, .sponsor-btn {
+    background-color: #2d8f2d;
+}
+
+.assets-btn:hover, .sponsor-btn:hover {
+    background-color: #39a139;
 }
 
 .queue-tip {

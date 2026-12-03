@@ -1,3 +1,5 @@
+// Opens the player window, or focuses the one already open, and remembers
+// its size and position between openings.
 (() => {
     const PLAYER_URL = chrome.runtime.getURL('src/popup/popup.html?window=1');
     const WINDOW_ID_KEY = 'playerWindowId';

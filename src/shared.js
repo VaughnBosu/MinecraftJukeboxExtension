@@ -1,6 +1,9 @@
+// Helpers loaded by the background worker, the offscreen player and the popup.
 (() => {
     const shared = globalThis.MinecraftJukeboxShared || (globalThis.MinecraftJukeboxShared = {});
 
+    // Uploaded disc audio is stored in IndexedDB as { key: assetKey, blob }.
+    // The popup writes it, and the background and offscreen player read it.
     const BLOB_DB_NAME = 'minecraftJukeboxAssets';
     const BLOB_DB_VERSION = 1;
     const BLOB_STORE_NAME = 'discBlobs';
@@ -23,69 +26,60 @@
         return typeof url === 'string' && /^https?:\/\//i.test(url);
     }
 
+    function sourceHost(url) {
+        try {
+            return isRemoteSource(url) ? new URL(url).hostname : null;
+        } catch (error) {
+            return null;
+        }
+    }
+
+    // Volume runs from 0 to 1 (100%), the range an audio element accepts.
     function clampVolume(value) {
-        return Number.isFinite(value) ? Math.min(Math.max(value, 0), 3) : 1;
+        return Number.isFinite(value) ? Math.min(Math.max(value, 0), 1) : 1;
     }
 
     function sendMessageSafe(payload) {
         return chrome.runtime.sendMessage(payload).catch(() => {});
     }
 
-    async function blobToBase64(blob) {
-        if (!(blob instanceof Blob)) {
-            return null;
-        }
-
-        const bytes = new Uint8Array(await blob.arrayBuffer());
-        return btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''));
-    }
-
-    function base64ToBlob(base64Data, mimeType = 'audio/ogg') {
-        if (typeof base64Data !== 'string' || !base64Data) {
-            return null;
-        }
-
-        const binaryString = atob(base64Data);
-        const bytes = new Uint8Array(binaryString.length);
-        for (let i = 0; i < binaryString.length; i += 1) {
-            bytes[i] = binaryString.charCodeAt(i);
-        }
-
-        return new Blob([bytes], { type: mimeType });
-    }
-
     function openBlobDb() {
         return new Promise((resolve, reject) => {
             const request = indexedDB.open(BLOB_DB_NAME, BLOB_DB_VERSION);
-            request.onupgradeneeded = event => {
-                const db = event.target.result;
-                if (!db.objectStoreNames.contains(BLOB_STORE_NAME)) {
-                    db.createObjectStore(BLOB_STORE_NAME, { keyPath: 'key' });
-                }
+            request.onupgradeneeded = () => {
+                request.result.createObjectStore(BLOB_STORE_NAME, { keyPath: 'key' });
             };
-            request.onsuccess = event => resolve(event.target.result);
+            request.onsuccess = () => resolve(request.result);
             request.onerror = () => reject(request.error);
         });
     }
 
-    async function readBlobFromCache(key) {
+    // Runs one request on the store and resolves with its result once the
+    // transaction commits. A failed request or commit (such as running out of
+    // storage) aborts the transaction and rejects.
+    async function withBlobStore(mode, makeRequest) {
         const db = await openBlobDb();
         try {
+            const transaction = db.transaction(BLOB_STORE_NAME, mode);
+            const request = makeRequest(transaction.objectStore(BLOB_STORE_NAME));
             return await new Promise((resolve, reject) => {
-                const request = db.transaction(BLOB_STORE_NAME, 'readonly')
-                    .objectStore(BLOB_STORE_NAME)
-                    .get(key);
-                request.onsuccess = () => {
-                    const { blob } = request.result || {};
-                    resolve(blob instanceof Blob ? blob : null);
-                };
-                request.onerror = () => reject(request.error);
+                transaction.oncomplete = () => resolve(request.result);
+                transaction.onabort = () => reject(transaction.error);
             });
         } finally {
             db.close();
         }
     }
 
+    async function readBlobFromCache(key) {
+        const record = await withBlobStore('readonly', store => store.get(key));
+        return record?.blob instanceof Blob ? record.blob : null;
+    }
+
+    // Normalizes a track from a message or from storage. The background plays
+    // a track from the first of these that works: the uploaded disc saved
+    // under its assetKey, its objectUrl, then each of its streamFallbacks.
+    // isStream tells whether the source playing is a remote stream.
     function sanitizeTrack(track) {
         if (!track || typeof track !== 'object') {
             return null;
@@ -96,7 +90,7 @@
             return null;
         }
 
-        const objectUrl = typeof track.objectUrl === 'string' && track.objectUrl
+        const objectUrl = typeof track.objectUrl === 'string' && isRemoteSource(track.objectUrl.trim())
             ? track.objectUrl.trim()
             : null;
         const assetKey = (typeof track.assetKey === 'string' && track.assetKey)
@@ -108,13 +102,9 @@
 
         const streamFallbacks = [];
         for (const candidate of Array.isArray(track.streamFallbacks) ? track.streamFallbacks : []) {
-            if (typeof candidate !== 'string') {
-                continue;
-            }
-
-            const trimmed = candidate.trim();
-            if (trimmed && trimmed !== objectUrl && isRemoteSource(trimmed) && !streamFallbacks.includes(trimmed)) {
-                streamFallbacks.push(trimmed);
+            const url = typeof candidate === 'string' ? candidate.trim() : '';
+            if (isRemoteSource(url) && url !== objectUrl && !streamFallbacks.includes(url)) {
+                streamFallbacks.push(url);
             }
         }
 
@@ -125,7 +115,7 @@
         if (streamFallbacks.length) {
             sanitized.streamFallbacks = streamFallbacks;
         }
-        if (Boolean(track.isStream) || isRemoteSource(objectUrl)) {
+        if (track.isStream === true) {
             sanitized.isStream = true;
         }
 
@@ -173,16 +163,14 @@
     }
 
     Object.assign(shared, {
-        BLOB_STORE_NAME,
         track,
         captureError,
         toAssetKey,
         isRemoteSource,
+        sourceHost,
         clampVolume,
         sendMessageSafe,
-        blobToBase64,
-        base64ToBlob,
-        openBlobDb,
+        withBlobStore,
         readBlobFromCache,
         sanitizeTrack,
         sanitizeTrackList

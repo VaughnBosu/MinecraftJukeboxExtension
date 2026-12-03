@@ -21,7 +21,7 @@ async function openSongs(page) {
 
 test.describe('Other tracks', () => {
     test('searches titles, albums, and artists and recovers from no results', async () => {
-        const launch = await launchExtension({ mockAudio: true });
+        const launch = await launchExtension();
         try {
             const page = await openPopupPage(launch.context, launch.extensionId);
             const search = await openSongs(page);
@@ -115,7 +115,7 @@ test.describe('Other tracks', () => {
     });
 
     test('plays and queues tracks from a later page without resetting the page', async () => {
-        const launch = await launchExtension({ mockAudio: true });
+        const launch = await launchExtension();
         try {
             const page = await openPopupPage(launch.context, launch.extensionId);
             await openSongs(page);
@@ -135,7 +135,7 @@ test.describe('Other tracks', () => {
     });
 
     test('plays a chosen song, queues another, and restores the queue on reopening', async () => {
-        const launch = await launchExtension({ mockAudio: true });
+        const launch = await launchExtension();
         try {
             const page = await openPopupPage(launch.context, launch.extensionId);
             const search = await openSongs(page);
@@ -171,7 +171,7 @@ test.describe('Other tracks', () => {
     });
 
     test('search typing leaves playback alone and song actions work with the keyboard', async () => {
-        const launch = await launchExtension({ mockAudio: true });
+        const launch = await launchExtension();
         try {
             const page = await openPopupPage(launch.context, launch.extensionId);
             const search = await openSongs(page);

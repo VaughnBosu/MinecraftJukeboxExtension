@@ -1,36 +1,28 @@
+// The Other Tracks list: every soundtrack track, searchable and shown a page
+// at a time, with buttons to play or queue each one.
 (() => {
     const shared = globalThis.MinecraftJukeboxShared;
     const catalog = globalThis.MinecraftJukeboxCatalog;
     const assets = globalThis.MinecraftJukeboxAssets;
+    const player = globalThis.MinecraftJukeboxPlayer;
     const PAGE_SIZE = 8;
 
+    // Accents are dropped, so searching "Oxygène" finds "Oxygene".
     function normalizeSearch(value) {
         return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
     }
 
     function selectTrack(track, queueOnly) {
-        const { discId, assetKey, objectUrl, isStream } = track;
         shared.track('song_played', { track: track.title, album: track.album, queued: queueOnly });
-
-        assets.setAssetsStatus(queueOnly ? `Added ${track.title} to the queue.` : '', queueOnly ? 'success' : null, {
-            autoClear: queueOnly
-        });
-
-        chrome.runtime.sendMessage({
-            type: queueOnly ? 'queueDisc' : 'playDisc',
-            discId,
-            assetKey,
-            objectUrl,
-            isStream
-        }).catch(() => {
-            assets.setAssetsStatus('Couldn’t reach the music player. Reopen the extension and try again.', 'error');
-        });
+        if (queueOnly) {
+            assets.setAssetsStatus(`Added ${track.title} to the queue.`, 'success', { autoClear: true });
+        }
+        player.sendTrack(track, queueOnly);
     }
 
     function createTrackRow(track) {
         const row = document.createElement('li');
         row.className = 'song-item';
-        row.dataset.songId = track.assetKey;
 
         const details = document.createElement('div');
         details.className = 'song-details';
@@ -67,7 +59,15 @@
         return row;
     }
 
-    function initialize({ container, searchInput, countLabel, emptyLabel, pagination, pageRange, previousPage, nextPage }) {
+    function initialize() {
+        const container = document.getElementById('song-list');
+        const searchInput = document.getElementById('song-search');
+        const countLabel = document.getElementById('song-count');
+        const emptyLabel = document.getElementById('song-empty');
+        const pagination = document.getElementById('song-pagination');
+        const pageRange = document.getElementById('song-page-range');
+        const previousPage = document.getElementById('song-page-prev');
+        const nextPage = document.getElementById('song-page-next');
         const tracks = catalog.getBackgroundTracks();
         const entries = tracks.map(track => ({
             row: createTrackRow(track),

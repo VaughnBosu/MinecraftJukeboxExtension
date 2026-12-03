@@ -1,386 +1,237 @@
+// The playback controls, queue and disc buttons. Each action is sent to the
+// background, and the view redraws from the state it broadcasts.
 (() => {
     const shared = globalThis.MinecraftJukeboxShared;
     const catalog = globalThis.MinecraftJukeboxCatalog;
+    const assets = globalThis.MinecraftJukeboxAssets;
 
+    const SEEK_STEP_SECONDS = 10;
+
+    const nowPlayingLabel = document.getElementById('now-playing');
+    const playPauseBtn = document.getElementById('play-pause-btn');
+    const rewindBtn = document.getElementById('rewind-btn');
+    const forwardBtn = document.getElementById('forward-btn');
+    const skipPrevBtn = document.getElementById('skip-prev-btn');
+    const skipNextBtn = document.getElementById('skip-next-btn');
+    const clearQueueBtn = document.getElementById('clear-queue-btn');
+    const progressBar = document.getElementById('progress-bar');
+    const currentTimeLabel = document.getElementById('current-time');
+    const durationLabel = document.getElementById('duration-time');
+    const queueList = document.getElementById('queue-list');
+    const volumeSlider = document.getElementById('volume-slider');
+    const volumeIcon = document.querySelector('.volume-icon');
+
+    // The background owns playback. Every open popup and player window shows
+    // the same state, which it broadcasts after each change.
     const state = {
-        dom: null,
-        assets: null,
-        activeDiscId: null,
-        isPlaying: false,
-        hasActiveTrack: false,
-        hasPrevTrack: false,
-        hasNextTrack: false,
-        isUserSeeking: false,
+        hasTrack: false,
         queue: [],
         history: [],
-        currentVolume: 1,
-        lastNonZeroVolume: 1,
-        pendingDiscActions: []
+        isSeeking: false,
+        volume: 1,
+        unmutedVolume: 1
     };
 
-    function sendMessage(payload, callback) {
-        chrome.runtime.sendMessage(payload, callback);
-    }
-
-    function setNowPlayingLabel(discId) {
-        state.dom.nowPlayingLabel.textContent = discId ? `Now Playing: ${discId}` : 'Now Playing:';
-    }
-
     function formatTime(seconds) {
-        if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
-        const totalSeconds = Math.floor(seconds);
-        return `${Math.floor(totalSeconds / 60)}:${String(totalSeconds % 60).padStart(2, '0')}`;
+        const total = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+        return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
     }
 
-    function updatePlayPauseLabel() {
-        state.dom.playPauseBtn.textContent = state.isPlaying ? 'Pause' : 'Play';
+    function setNowPlaying(discId) {
+        nowPlayingLabel.textContent = discId ? `Now Playing: ${discId}` : 'Now Playing:';
     }
 
-    function updateControlsState({
-        hasTrack = state.hasActiveTrack,
-        hasPrev = state.hasPrevTrack,
-        hasNext = state.hasNextTrack
-    } = {}) {
-        state.hasActiveTrack = hasTrack;
-        state.hasPrevTrack = hasPrev;
-        state.hasNextTrack = hasNext;
-
-        [state.dom.playPauseBtn, state.dom.rewindBtn, state.dom.forwardBtn].forEach(button => {
-            button.disabled = !state.hasActiveTrack;
-        });
-        state.dom.progressBar.disabled = !state.hasActiveTrack || Number(state.dom.progressBar.max) === 0;
-        state.dom.skipPrevBtn.disabled = !state.hasPrevTrack;
-        state.dom.skipNextBtn.disabled = !state.hasNextTrack;
-    }
-
-    function resetProgressDisplay() {
-        state.dom.progressBar.value = 0;
-        state.dom.progressBar.max = 0;
-        state.dom.currentTimeLabel.textContent = '0:00';
-        state.dom.durationLabel.textContent = '0:00';
-        state.isPlaying = false;
-        updatePlayPauseLabel();
-    }
-
-    function updateVolumeIcon() {
-        const muted = state.currentVolume <= 0.005;
-        state.dom.volumeIcon.classList.toggle('muted', muted);
-        state.dom.volumeIcon.setAttribute('aria-label', muted ? 'Unmute' : 'Mute');
-        state.dom.volumeIcon.setAttribute('aria-pressed', String(muted));
-        state.dom.volumeIcon.title = muted ? 'Unmute' : 'Mute';
-    }
-
-    function applyVolume(normalized, { send = false } = {}) {
-        state.currentVolume = normalized;
-        if (normalized > 0.005) {
-            state.lastNonZeroVolume = normalized;
+    function updateControls() {
+        for (const button of [playPauseBtn, rewindBtn, forwardBtn]) {
+            button.disabled = !state.hasTrack;
         }
-        state.dom.volumeSlider.value = String(Math.round(normalized * 100));
-        if (send) {
-            sendMessage({ type: 'setVolume', volume: normalized });
-        }
-        updateVolumeIcon();
+        progressBar.disabled = !state.hasTrack || Number(progressBar.max) === 0;
+        skipPrevBtn.disabled = !state.history.length;
+        skipNextBtn.disabled = !state.queue.length;
+        clearQueueBtn.disabled = !state.queue.length;
     }
 
-    function applyStatus(status = {}) {
-        const { currentTime = 0, duration = 0, isPlaying: playing = false, discId } = status;
+    // Progress comes from the offscreen player while audio loads and plays,
+    // and from the background with each state update. A duration of 0 means
+    // the current source has not loaded yet.
+    function applyProgress({ currentTime = 0, duration = 0, isPlaying = false, discId } = {}) {
+        if (discId) setNowPlaying(discId);
 
-        if (discId) {
-            state.activeDiscId = discId;
-            setNowPlayingLabel(discId);
+        const total = Number.isFinite(duration) && duration > 0 ? duration : 0;
+        progressBar.max = total;
+        durationLabel.textContent = formatTime(total);
+        if (!state.isSeeking) {
+            const time = Number.isFinite(currentTime) ? (total ? Math.min(currentTime, total) : currentTime) : 0;
+            progressBar.value = time;
+            currentTimeLabel.textContent = formatTime(time);
         }
 
-        const hasDuration = Number.isFinite(duration) && duration > 0;
-        if (hasDuration) {
-            state.dom.progressBar.max = duration;
-            state.dom.durationLabel.textContent = formatTime(duration);
-        } else if (!state.hasActiveTrack) {
-            state.dom.progressBar.max = 0;
-            state.dom.durationLabel.textContent = '0:00';
-        }
-
-        if (!state.isUserSeeking) {
-            const safeTime = hasDuration ? Math.min(currentTime, duration) : currentTime;
-            state.dom.progressBar.value = Number.isFinite(safeTime) ? safeTime : 0;
-            state.dom.currentTimeLabel.textContent = formatTime(safeTime);
-        }
-
-        state.isPlaying = Boolean(playing);
-        updatePlayPauseLabel();
-        updateControlsState();
+        playPauseBtn.textContent = isPlaying ? 'Pause' : 'Play';
+        updateControls();
     }
 
     function renderQueue() {
-        const items = [];
-        if (!state.queue.length) {
+        const items = state.queue.map((item, index) => {
+            const listItem = document.createElement('li');
+            listItem.className = 'queue-item';
+
+            const title = document.createElement('span');
+            title.className = 'queue-item-title';
+            title.textContent = item.discId;
+
+            const controls = document.createElement('div');
+            controls.className = 'queue-item-controls';
+            for (const [className, glyph, action, disabled] of [
+                ['queue-move-up', '⬆', 'Move up', index === 0],
+                ['queue-move-down', '⬇', 'Move down', index === state.queue.length - 1],
+                ['queue-remove', '✖', 'Remove', false]
+            ]) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = className;
+                button.dataset.index = String(index);
+                button.textContent = glyph;
+                button.setAttribute('aria-label', `${action} ${item.discId}`);
+                button.disabled = disabled;
+                controls.appendChild(button);
+            }
+
+            listItem.append(title, controls);
+            return listItem;
+        });
+
+        if (!items.length) {
             const emptyItem = document.createElement('li');
             emptyItem.className = 'empty-queue';
             emptyItem.textContent = 'Queue is empty';
             items.push(emptyItem);
-        } else {
-            state.queue.forEach((item, index) => {
-                const listItem = document.createElement('li');
-                listItem.className = 'queue-item';
-                listItem.dataset.index = String(index);
-
-                const title = document.createElement('span');
-                title.className = 'queue-item-title';
-                title.textContent = item.discId;
-
-                const controls = document.createElement('div');
-                controls.className = 'queue-item-controls';
-                [
-                    ['queue-move-up', '⬆', index === 0],
-                    ['queue-move-down', '⬇', index === state.queue.length - 1],
-                    ['queue-remove', '✖', false]
-                ].forEach(([className, glyph, disabled]) => {
-                    const button = document.createElement('button');
-                    button.className = className;
-                    button.dataset.index = String(index);
-                    button.textContent = glyph;
-                    const action = className === 'queue-remove' ? 'Remove' : className === 'queue-move-up' ? 'Move up' : 'Move down';
-                    button.setAttribute('aria-label', `${action} ${item.discId}`);
-                    button.disabled = disabled;
-                    controls.appendChild(button);
-                });
-
-                listItem.appendChild(title);
-                listItem.appendChild(controls);
-                items.push(listItem);
-            });
         }
-
-        state.dom.queueList.replaceChildren(...items);
-        state.dom.clearQueueBtn.disabled = state.queue.length === 0;
-
-        updateControlsState({
-            hasPrev: state.history.length > 0,
-            hasNext: state.queue.length > 0
-        });
+        queueList.replaceChildren(...items);
     }
 
-    function applyState(nextState = {}) {
-        const { currentTrack = null, queue = [], history = [], progress, volume } = nextState;
+    function applyVolume(volume, { send = false } = {}) {
+        state.volume = volume;
+        if (volume > 0) state.unmutedVolume = volume;
+        volumeSlider.value = String(Math.round(volume * 100));
 
+        const muted = volume === 0;
+        volumeIcon.classList.toggle('muted', muted);
+        volumeIcon.setAttribute('aria-pressed', String(muted));
+        volumeIcon.title = muted ? 'Unmute' : 'Mute';
+
+        if (send) shared.sendMessageSafe({ type: 'setVolume', volume });
+    }
+
+    function applyState({ currentTrack = null, queue = [], history = [], progress, volume } = {}) {
         state.queue = Array.isArray(queue) ? queue : [];
         state.history = Array.isArray(history) ? history : [];
+        state.hasTrack = Boolean(currentTrack?.discId);
+        setNowPlaying(currentTrack?.discId);
         renderQueue();
-
-        const discId = currentTrack?.discId || null;
-        state.activeDiscId = discId;
-        setNowPlayingLabel(discId);
-        updateControlsState({ hasTrack: Boolean(discId) });
-        if (!discId && (!progress || !progress.isPlaying)) {
-            resetProgressDisplay();
-        }
-
-        if (progress) {
-            applyStatus(progress);
-        }
-
-        if (typeof volume === 'number') {
-            applyVolume(shared.clampVolume(volume));
-        }
-
-        updateVolumeIcon();
+        applyProgress(progress);
+        if (typeof volume === 'number') applyVolume(volume);
     }
 
-    function requestFullState() {
-        sendMessage({ type: 'requestState' }, response => {
-            if (chrome.runtime.lastError) return;
-            if (response) {
-                applyState(response);
-            }
+    function control(command, value) {
+        if (state.hasTrack) shared.sendMessageSafe({ type: 'control', command, value });
+    }
+
+    // Plays a track now, or adds it to the end of the queue. Starting a track
+    // clears any earlier status message.
+    function sendTrack({ discId, assetKey, objectUrl, streamFallbacks }, queueOnly) {
+        if (!queueOnly) assets.setAssetsStatus('');
+        chrome.runtime.sendMessage({
+            type: queueOnly ? 'queueDisc' : 'playDisc',
+            discId,
+            assetKey,
+            objectUrl,
+            streamFallbacks
+        }).catch(() => {
+            assets.setAssetsStatus('Couldn’t reach the music player. Reopen the extension and try again.', 'error');
         });
     }
 
-    function seekRelative(offset) {
-        if (!state.hasActiveTrack) return;
-        sendMessage({ type: 'control', command: 'seekRelative', value: offset });
-    }
-
-    function seekTo(time) {
-        if (!state.hasActiveTrack) return;
-        sendMessage({ type: 'control', command: 'seekTo', value: time });
-    }
-
-    function togglePlayback() {
-        if (!state.hasActiveTrack) return;
-        sendMessage({ type: 'control', command: 'toggle' });
-    }
-
-    function enqueuePendingDiscAction(action) {
-        state.pendingDiscActions = state.pendingDiscActions.filter(item => item.discId !== action.discId);
-        state.pendingDiscActions.push(action);
-    }
-
-    function flushPendingDiscActions() {
-        if (!state.assets.isReady() || !state.pendingDiscActions.length) return;
-        const actions = state.pendingDiscActions.splice(0);
-        actions.forEach(action => handleDiscSelection(action.discId, { queueOnly: action.queueOnly, allowRetry: false }));
-    }
-
-    function handleJukeboxSelection({ queueOnly = false } = {}) {
-        const payloads = catalog.buildJukeboxTrackPayloads();
-
-        payloads.forEach((payload, index) => {
-            sendMessage({
-                type: queueOnly || index > 0 ? 'queueDisc' : 'playDisc',
-                ...payload
-            });
-        });
-
+    // The jukebox plays a shuffled set of tracks: the first now, the rest queued.
+    function playJukebox(queueOnly) {
+        const tracks = catalog.buildJukeboxTrackPayloads();
+        tracks.forEach((track, index) => sendTrack(track, queueOnly || index > 0));
         shared.track('disc_played', { disc: 'the_jukebox', source: 'stream', queued: queueOnly });
-
         if (queueOnly) {
-            state.assets.setAssetsStatus(`Queued ${payloads.length} tracks from The Jukebox.`, 'success', {
-                autoClear: true,
-                clearDelay: 4000
-            });
-        } else {
-            state.assets.setAssetsStatus('');
+            assets.setAssetsStatus(`Queued ${tracks.length} tracks from The Jukebox.`, 'success', { autoClear: true });
         }
     }
 
-    function handleDiscSelection(discId, { queueOnly = false, allowRetry = true } = {}) {
-        if (!discId) return;
+    function selectDisc(discId, queueOnly) {
         if (catalog.isJukeboxDisc(discId)) {
-            handleJukeboxSelection({ queueOnly });
+            playJukebox(queueOnly);
             return;
         }
 
-        const canStreamImmediately = catalog.hasStreamingSource(discId);
-        const expectLocalLibrary = state.assets.hasExpectedLocalLibrary();
-
-        if (!state.assets.isReady() && !canStreamImmediately) {
-            if (allowRetry) {
-                enqueuePendingDiscAction({ discId, queueOnly });
-                if (!expectLocalLibrary) {
-                    shared.track('disc_unavailable', { disc: discId, reason: 'needs_assets' });
-                    state.assets.setAssetsStatus(state.assets.withAssetsHint(queueOnly
-                        ? 'Upload your Minecraft assets to add this disc.'
-                        : 'Upload your Minecraft assets to play this disc.'), 'warning');
-                }
-            }
-            return;
-        }
-
-        const entry = state.assets.resolveDiscEntry(discId, { allowStreaming: canStreamImmediately });
-        if (!entry) {
-            if (!state.assets.isReady() && expectLocalLibrary) {
-                if (allowRetry) {
-                    enqueuePendingDiscAction({ discId, queueOnly });
-                }
-            } else if (canStreamImmediately) {
-                shared.track('disc_unavailable', { disc: discId, reason: 'stream_unavailable' });
-                state.assets.setAssetsStatus('Streaming isn’t available for this track. Upload your Minecraft assets to play it.', 'warning');
-            } else if (!state.assets.hasDiscLibrary()) {
-                shared.track('disc_unavailable', { disc: discId, reason: 'needs_assets' });
-                state.assets.setAssetsStatus(state.assets.withAssetsHint(queueOnly
-                    ? 'Choose your Minecraft assets folder before adding discs.'
-                    : 'Choose your Minecraft assets folder to play discs.'), 'warning');
-            } else {
-                // The disc is missing from every uploaded index or its file
-                // never saved, usually because the newest Minecraft version
-                // the player has launched predates it.
-                shared.track('disc_unavailable', { disc: discId, reason: 'not_in_library' });
-                const label = document.querySelector(`.disc[data-disc-id="${CSS.escape(discId)}"]`)?.dataset.discLabel || discId;
-                state.assets.setAssetsStatus(`No local audio found for "${label}". Launch the latest Minecraft version once, then choose your assets folder again.`, 'error');
-            }
-            return;
-        }
-
-        const payload = { type: queueOnly ? 'queueDisc' : 'playDisc', discId, assetKey: entry.assetKey };
-        if (entry.objectUrl) payload.objectUrl = entry.objectUrl;
-        if (entry.streamFallbacks?.length) payload.streamFallbacks = entry.streamFallbacks;
-        if (entry.isStream) payload.isStream = true;
-        sendMessage(payload);
-        shared.track('disc_played', { disc: discId, source: entry.isStream ? 'stream' : 'local', queued: queueOnly });
-    }
-
-    function handleQueueListClick(event) {
-        const target = event.target;
-        if (!(target instanceof HTMLButtonElement) || target.disabled) return;
-        const index = Number.parseInt(target.dataset.index, 10);
-        if (!Number.isInteger(index)) return;
-
-        if (target.classList.contains('queue-remove')) {
-            sendMessage({ type: 'removeFromQueue', index });
-        } else if (target.classList.contains('queue-move-up')) {
-            sendMessage({ type: 'reorderQueue', fromIndex: index, toIndex: index - 1 });
-        } else if (target.classList.contains('queue-move-down')) {
-            sendMessage({ type: 'reorderQueue', fromIndex: index, toIndex: index + 1 });
-        }
+        // The background plays a disc's saved upload when it has one, and
+        // otherwise its catalog stream sources, in order.
+        const assetKey = shared.toAssetKey(discId);
+        const [objectUrl, ...streamFallbacks] = catalog.getStreamingSources(assetKey);
+        sendTrack({ discId, assetKey, objectUrl, streamFallbacks }, queueOnly);
+        const source = assets.hasSavedDisc(assetKey) ? 'local' : 'stream';
+        shared.track('disc_played', { disc: discId, source, queued: queueOnly });
     }
 
     function handleDiscEvent(event, queueOnly) {
         const disc = event.target instanceof Element ? event.target.closest('.disc') : null;
-        if (!(disc instanceof HTMLElement)) return;
+        if (!disc?.dataset.discId) return;
+        if (event.type === 'contextmenu') event.preventDefault();
+        selectDisc(disc.dataset.discId, queueOnly);
+    }
 
-        if (event.type === 'contextmenu') {
-            event.preventDefault();
+    function handleQueueClick(event) {
+        const button = event.target;
+        if (!(button instanceof HTMLButtonElement) || button.disabled) return;
+        const index = Number(button.dataset.index);
+
+        if (button.classList.contains('queue-remove')) {
+            shared.sendMessageSafe({ type: 'removeFromQueue', index });
+        } else {
+            const offset = button.classList.contains('queue-move-up') ? -1 : 1;
+            shared.sendMessageSafe({ type: 'reorderQueue', fromIndex: index, toIndex: index + offset });
         }
-
-        const discId = disc.dataset.discId;
-        if (!discId) return;
-
-        if (disc.classList.contains('disabled')) {
-            shared.track('disc_unavailable', { disc: discId, reason: 'needs_assets' });
-            state.assets.openDiscHelpPage();
-            return;
-        }
-
-        handleDiscSelection(discId, { queueOnly });
     }
 
     function bindEvents() {
-        state.dom.playPauseBtn.addEventListener('click', togglePlayback);
-        state.dom.rewindBtn.addEventListener('click', () => seekRelative(-10));
-        state.dom.forwardBtn.addEventListener('click', () => seekRelative(10));
-        state.dom.skipNextBtn.addEventListener('click', () => sendMessage({ type: 'skipNext' }));
-        state.dom.skipPrevBtn.addEventListener('click', () => sendMessage({ type: 'skipPrevious' }));
-        state.dom.clearQueueBtn.addEventListener('click', () => sendMessage({ type: 'clearQueue' }));
-        state.dom.queueList.addEventListener('click', handleQueueListClick);
+        playPauseBtn.addEventListener('click', () => control('toggle'));
+        rewindBtn.addEventListener('click', () => control('seekRelative', -SEEK_STEP_SECONDS));
+        forwardBtn.addEventListener('click', () => control('seekRelative', SEEK_STEP_SECONDS));
+        skipNextBtn.addEventListener('click', () => shared.sendMessageSafe({ type: 'skipNext' }));
+        skipPrevBtn.addEventListener('click', () => shared.sendMessageSafe({ type: 'skipPrevious' }));
+        clearQueueBtn.addEventListener('click', () => shared.sendMessageSafe({ type: 'clearQueue' }));
+        queueList.addEventListener('click', handleQueueClick);
 
-        state.dom.progressBar.addEventListener('input', event => {
-            state.isUserSeeking = true;
-            state.dom.currentTimeLabel.textContent = formatTime(parseFloat(event.target.value));
+        // Progress updates leave the thumb alone while the user drags it.
+        progressBar.addEventListener('input', () => {
+            state.isSeeking = true;
+            currentTimeLabel.textContent = formatTime(Number(progressBar.value));
+        });
+        progressBar.addEventListener('change', () => {
+            state.isSeeking = false;
+            control('seekTo', Number(progressBar.value));
         });
 
-        state.dom.progressBar.addEventListener('change', event => {
-            seekTo(parseFloat(event.target.value));
-            state.isUserSeeking = false;
+        volumeSlider.addEventListener('input', () => {
+            applyVolume(Number(volumeSlider.value) / 100, { send: true });
+        });
+        volumeIcon.addEventListener('click', () => {
+            applyVolume(state.volume > 0 ? 0 : state.unmutedVolume, { send: true });
         });
 
-        state.dom.volumeSlider.addEventListener('input', event => {
-            const value = Number.parseInt(event.target.value, 10);
-            if (!Number.isFinite(value)) return;
-
-            const normalized = shared.clampVolume(value / 100);
-            if (Math.abs(normalized - state.currentVolume) < 0.005) return;
-            applyVolume(normalized, { send: true });
-        });
-
-        state.dom.volumeIcon.addEventListener('click', () => {
-            const muted = state.currentVolume <= 0.005;
-            applyVolume(muted ? (state.lastNonZeroVolume > 0.005 ? state.lastNonZeroVolume : 1) : 0, { send: true });
-        });
-
+        // Space plays or pauses and the left and right arrow keys seek, unless
+        // a field, button or link has focus and needs the key itself.
         window.addEventListener('keydown', event => {
             if (event.defaultPrevented) return;
-            const target = event.target;
-            if (target instanceof HTMLInputElement
-                || target instanceof HTMLTextAreaElement
-                || target instanceof HTMLSelectElement
-                || target?.closest('button, a')
-                || target?.isContentEditable) {
-                return;
-            }
+            if (event.target instanceof Element && event.target.closest('input, select, button, a')) return;
 
             const actions = {
-                Space: togglePlayback,
-                ArrowLeft: () => seekRelative(-10),
-                ArrowRight: () => seekRelative(10)
+                Space: () => control('toggle'),
+                ArrowLeft: () => control('seekRelative', -SEEK_STEP_SECONDS),
+                ArrowRight: () => control('seekRelative', SEEK_STEP_SECONDS)
             };
             const action = actions[event.code];
             if (action) {
@@ -388,35 +239,28 @@
                 action();
             }
         });
+
+        // Clicking a disc plays it. Right-click, or a click with Shift, Alt or
+        // Command held, queues it instead.
+        document.addEventListener('click', event => {
+            handleDiscEvent(event, event.shiftKey || event.altKey || event.metaKey);
+        });
+        document.addEventListener('contextmenu', event => handleDiscEvent(event, true));
+
+        chrome.runtime.onMessage.addListener(message => {
+            if (message?.type === 'progress') {
+                applyProgress(message);
+            } else if (message?.type === 'stateUpdate') {
+                applyState(message.state);
+            }
+        });
     }
 
-    function handleRuntimeMessage(message) {
-        if (message.type === 'progress') {
-            applyStatus(message);
-        } else if (message.type === 'stateUpdate') {
-            applyState(message.state || {});
-        } else if (message.type === 'playbackStopped') {
-            requestFullState();
-        }
-    }
-
-    function initialize({ dom, assets }) {
-        state.dom = dom;
-        state.assets = assets;
-        updateVolumeIcon();
+    function initialize() {
         bindEvents();
-
-        renderQueue();
-        updateControlsState({ hasTrack: false, hasPrev: false, hasNext: false });
-        setNowPlayingLabel(null);
-        requestFullState();
+        applyState();
+        chrome.runtime.sendMessage({ type: 'requestState' }).then(applyState, () => {});
     }
 
-    globalThis.MinecraftJukeboxPlayer = {
-        initialize,
-        handleDiscClick: event => handleDiscEvent(event, event.shiftKey || event.altKey || event.metaKey),
-        handleDiscContextMenu: event => handleDiscEvent(event, true),
-        handleRuntimeMessage,
-        flushPendingDiscActions
-    };
+    globalThis.MinecraftJukeboxPlayer = { initialize, sendTrack };
 })();

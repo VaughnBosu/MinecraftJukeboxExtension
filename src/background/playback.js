@@ -1,52 +1,59 @@
+// The player: the current track, queue and history, and the offscreen
+// document that plays the audio. Every change is saved to storage and
+// broadcast to open popups and player windows.
 (() => {
     const bg = globalThis.MinecraftJukeboxBackground;
-    const shared = globalThis.MinecraftJukeboxShared;
     const {
         sanitizeTrack,
         sanitizeTrackList,
         clampVolume,
         isRemoteSource,
+        sourceHost,
         sendMessageSafe,
-        track
-    } = shared;
+        toAssetKey,
+        // Aliased because `track` in this file means the track being played.
+        track: trackEvent
+    } = globalThis.MinecraftJukeboxShared;
 
-    const DEFAULT_VOLUME = 1;
     const MAX_CONSECUTIVE_ERRORS = 3;
     const ERROR_ADVANCE_DELAY_MS = 500;
-    let creatingOffscreen = null;
+    const MAX_HISTORY = 100;
 
     const resetProgress = () => ({ currentTime: 0, duration: 0, isPlaying: false });
 
-    bg.playbackState = {
+    const state = {
         currentTrack: null,
         queue: [],
         history: [],
         progress: resetProgress()
     };
+    let volumeLevel = 1;
+    // Whether the offscreen player has the current track loaded.
+    let hasActiveAudioSession = false;
+    // Tracks that failed in a row. A track counts once, however many of its
+    // sources failed.
+    let consecutiveErrors = 0;
+    // The current track's sources, which one is playing (1 = its first), and
+    // the host of the first source that failed, until a later source plays.
+    let currentSources = [];
+    let currentAttempt = 1;
+    let failedHost = null;
+    let creatingOffscreen = null;
 
-    bg.hasActiveAudioSession = false;
-    bg.volumeLevel = DEFAULT_VOLUME;
-    bg.consecutiveStreamErrors = 0;
-
-    bg.loadStateFromStorage = async function loadStateFromStorage() {
+    async function loadState() {
         try {
             const stored = await chrome.storage.local.get(['playbackState', 'volumeLevel']);
-            if (stored?.playbackState) {
-                const { currentTrack = null, queue = [], history = [] } = stored.playbackState;
-                bg.playbackState.currentTrack = sanitizeTrack(currentTrack);
-                bg.playbackState.queue = sanitizeTrackList(queue);
-                bg.playbackState.history = sanitizeTrackList(history);
-            }
-
-            if (typeof stored?.volumeLevel === 'number') {
-                bg.volumeLevel = clampVolume(stored.volumeLevel);
-            }
+            const { currentTrack, queue, history } = stored.playbackState || {};
+            state.currentTrack = sanitizeTrack(currentTrack);
+            state.queue = sanitizeTrackList(queue);
+            state.history = sanitizeTrackList(history).slice(-MAX_HISTORY);
+            volumeLevel = clampVolume(stored.volumeLevel);
         } catch (error) {
-            /* ignore storage load issues */
+            // Start with an empty player if storage can't be read.
         }
-    };
+    }
 
-    bg.createOffscreen = async function createOffscreen() {
+    async function createOffscreen() {
         if (!creatingOffscreen) {
             creatingOffscreen = (async () => {
                 if (await chrome.offscreen.hasDocument()) return;
@@ -60,374 +67,298 @@
             });
         }
         await creatingOffscreen;
-    };
-
-    bg.sendToOffscreen = sendMessageSafe;
-
-    bg.playSound = async function playSound({ source = null, volume = DEFAULT_VOLUME, discId = null, assetKey = null } = {}) {
-        await bg.createOffscreen();
-        const play = { volume, discId };
-
-        if (assetKey && bg.blobAssetLibrary.has(assetKey)) {
-            play.cacheKey = assetKey;
-        }
-        if (typeof source === 'string') {
-            play.source = source;
-        }
-
-        await sendMessageSafe({ play });
-    };
-
-    bg.getStateSnapshot = function getStateSnapshot() {
-        return {
-            currentTrack: sanitizeTrack(bg.playbackState.currentTrack),
-            queue: sanitizeTrackList(bg.playbackState.queue),
-            history: sanitizeTrackList(bg.playbackState.history),
-            progress: { ...bg.playbackState.progress },
-            volume: bg.volumeLevel
-        };
-    };
-
-    bg.persistState = function persistState() {
-        const { currentTrack, queue, history } = bg.getStateSnapshot();
-        return chrome.storage.local.set({ playbackState: { currentTrack, queue, history } }).catch(() => {});
-    };
-
-    bg.broadcastState = function broadcastState() {
-        sendMessageSafe({ type: 'stateUpdate', state: bg.getStateSnapshot() });
-    };
-
-    bg.applyVolumeLevel = function applyVolumeLevel(level) {
-        const clamped = clampVolume(level);
-        const changed = clamped !== bg.volumeLevel;
-
-        bg.volumeLevel = clamped;
-        chrome.storage.local.set({ volumeLevel: clamped }).catch(() => {});
-
-        if (changed) {
-            bg.sendToOffscreen({ setVolume: clamped });
-            bg.broadcastState();
-        }
-    };
-
-    bg.playTrack = async function playTrack(track, { pushCurrentToHistory = true } = {}) {
-        const sanitized = sanitizeTrack(track);
-        if (!sanitized) {
-            return false;
-        }
-
-        const { discId, assetKey, objectUrl = null } = sanitized;
-        const fallbackQueue = sanitized.streamFallbacks ? sanitized.streamFallbacks.slice() : [];
-
-        let record;
-        let source = null;
-        if (sanitized.isStream || isRemoteSource(objectUrl)) {
-            source = isRemoteSource(objectUrl) ? objectUrl : fallbackQueue.shift();
-            if (!source) {
-                return false;
-            }
-            record = { discId, assetKey, objectUrl: source, isStream: true };
-            if (fallbackQueue.length) {
-                record.streamFallbacks = fallbackQueue;
-            }
-        } else if (bg.blobAssetLibrary.has(assetKey) || objectUrl) {
-            record = sanitized;
-            source = bg.blobAssetLibrary.has(assetKey) ? null : objectUrl;
-        } else {
-            console.error(`[MinecraftJukebox] No audio source found for ${discId}`);
-            track('playback_failed', { track: discId, source: 'local', reason: 'no_audio_source' });
-            bg.notifyAssetsIssue(`Unable to load audio for ${discId}.`, { level: 'error', discId });
-            return false;
-        }
-
-        if (pushCurrentToHistory && bg.playbackState.currentTrack) {
-            bg.playbackState.history.push(bg.playbackState.currentTrack);
-        }
-
-        bg.playbackState.currentTrack = record;
-        bg.playbackState.progress = resetProgress();
-
-        await bg.playSound({
-            source: source || undefined,
-            volume: bg.volumeLevel,
-            discId,
-            assetKey: record.isStream ? undefined : assetKey
-        });
-        bg.hasActiveAudioSession = true;
-        await bg.persistState();
-        bg.broadcastState();
-        return true;
-    };
-
-    bg.advanceQueue = async function advanceQueue({ shouldStopCurrent = false } = {}) {
-        const previousTrack = bg.playbackState.currentTrack;
-
-        if (previousTrack) {
-            bg.playbackState.history.push(previousTrack);
-        }
-
-        while (bg.playbackState.queue.length) {
-            const candidate = bg.playbackState.queue.shift();
-            if (await bg.playTrack(candidate, { pushCurrentToHistory: false })) {
-                return;
-            }
-        }
-
-        bg.playbackState.currentTrack = null;
-        bg.playbackState.progress = resetProgress();
-        bg.hasActiveAudioSession = false;
-
-        if (shouldStopCurrent && previousTrack) {
-            bg.sendToOffscreen({ stop: true });
-        }
-
-        await bg.persistState();
-        bg.broadcastState();
-    };
-
-    bg.handleControl = async function handleControl(command, value) {
-        switch (command) {
-            case 'toggle':
-                if (!bg.playbackState.currentTrack) {
-                    return;
-                }
-                if (!bg.hasActiveAudioSession) {
-                    await bg.playTrack(bg.playbackState.currentTrack, { pushCurrentToHistory: false });
-                    return;
-                }
-                bg.sendToOffscreen({ toggle: true });
-                break;
-            case 'seekRelative':
-                bg.sendToOffscreen({ seekRelative: value });
-                break;
-            case 'seekTo':
-                bg.sendToOffscreen({ seekTo: value });
-                break;
-            default:
-                break;
-        }
-    };
-
-    function resolveRequestedTrack(message, missingLibraryMessage) {
-        const { discId } = message;
-        if (!discId) {
-            return null;
-        }
-
-        const providedUrl = typeof message.objectUrl === 'string' ? message.objectUrl : null;
-        const resolvedKey = (isRemoteSource(providedUrl) && shared.toAssetKey(message.assetKey))
-            || bg.resolveAssetKey(message.assetKey ?? discId)
-            || (providedUrl ? shared.toAssetKey(discId) : null);
-
-        if (!bg.hasDiscLibrary() && !providedUrl) {
-            bg.notifyAssetsIssue(missingLibraryMessage, { level: 'warning', discId });
-            return null;
-        }
-
-        if (!resolvedKey && !providedUrl) {
-            bg.notifyAssetsIssue(`No local audio found for ${discId}.`, { level: 'error', discId });
-            return null;
-        }
-
-        const track = sanitizeTrack({
-            discId,
-            assetKey: resolvedKey,
-            objectUrl: providedUrl,
-            streamFallbacks: message.streamFallbacks,
-            isStream: Boolean(message.isStream)
-        });
-
-        if (!track) {
-            bg.notifyAssetsIssue(`Unable to queue ${discId}.`, { level: 'error', discId });
-        }
-
-        return track;
     }
 
-    bg.handlePlayDisc = async function handlePlayDisc(message) {
-        const track = resolveRequestedTrack(message, 'Select your Minecraft assets folder before playing.');
-        if (!track) {
-            return;
+    function getStateSnapshot() {
+        return { ...state, volume: volumeLevel };
+    }
+
+    function broadcastState() {
+        sendMessageSafe({ type: 'stateUpdate', state: getStateSnapshot() });
+    }
+
+    async function commitState() {
+        const { currentTrack, queue, history } = state;
+        await chrome.storage.local.set({ playbackState: { currentTrack, queue, history } }).catch(() => {});
+        broadcastState();
+    }
+
+    // Shown in the popup's status line.
+    function notifyStatus(message, level) {
+        sendMessageSafe({ type: 'minecraftAssetsStatus', message, level });
+    }
+
+    function pushHistory(track) {
+        state.history.push(track);
+        if (state.history.length > MAX_HISTORY) state.history.shift();
+    }
+
+    function isCurrent(discId) {
+        return Boolean(state.currentTrack) && discId === state.currentTrack.discId;
+    }
+
+    // Where a track can play from, in the order they are tried: its saved
+    // upload, then its objectUrl, then its stream fallbacks.
+    function getSources(track) {
+        const sources = [];
+        if (bg.savedDiscs.has(track.assetKey)) sources.push({ cacheKey: track.assetKey });
+        if (track.objectUrl) sources.push({ source: track.objectUrl });
+        for (const source of track.streamFallbacks || []) sources.push({ source });
+        return sources;
+    }
+
+    // Makes a track the current one and plays its first source, from
+    // `startTime` seconds in. Returns false, and reports the failure, when the
+    // track has no source.
+    async function playTrack(requested, { pushCurrentToHistory = true, startTime = 0 } = {}) {
+        const track = sanitizeTrack(requested);
+        if (!track) return false;
+
+        const sources = getSources(track);
+        if (!sources.length) {
+            console.error(`[MinecraftJukebox] No audio source found for ${track.discId}`);
+            trackEvent('playback_failed', { track: track.discId, source: 'local', reason: 'no_audio_source' });
+            notifyStatus(`Unable to load audio for ${track.discId}.`, 'error');
+            return false;
         }
 
-        const pushHistory = Boolean(
-            bg.playbackState.currentTrack
-            && bg.playbackState.currentTrack.discId !== track.discId
-        );
-        await bg.playTrack(track, { pushCurrentToHistory: pushHistory });
+        if (pushCurrentToHistory && state.currentTrack) pushHistory(state.currentTrack);
+        state.currentTrack = track;
+        currentSources = sources;
+        failedHost = null;
+        await playSource(1, startTime);
+        return true;
+    }
+
+    // Plays source number `attempt` of the current track.
+    async function playSource(attempt, startTime = 0) {
+        const track = state.currentTrack;
+        const from = currentSources[attempt - 1];
+        currentAttempt = attempt;
+        // Describes the source being played, whatever the request asked for.
+        track.isStream = isRemoteSource(from.source);
+        state.progress = { ...resetProgress(), currentTime: startTime };
+        hasActiveAudioSession = true;
+
+        await createOffscreen();
+        await sendMessageSafe({ play: { discId: track.discId, volume: volumeLevel, startTime, ...from } });
+        await commitState();
+    }
+
+    // Chrome closes the offscreen document after 30 seconds without sound,
+    // such as while paused or muted, and its audio with it.
+    async function isTrackLoaded() {
+        return hasActiveAudioSession && await chrome.offscreen.hasDocument();
+    }
+
+    // Plays the current track again from where it stopped.
+    function resumeCurrentTrack() {
+        return playTrack(state.currentTrack, { pushCurrentToHistory: false, startTime: state.progress.currentTime });
+    }
+
+    // Plays the first queued track that has audio. With none left, the
+    // player empties; `stop` also halts the offscreen player.
+    async function advanceQueue({ stop = false } = {}) {
+        while (state.queue.length) {
+            if (await playTrack(state.queue.shift())) return;
+        }
+
+        if (state.currentTrack) pushHistory(state.currentTrack);
+        state.currentTrack = null;
+        state.progress = resetProgress();
+        hasActiveAudioSession = false;
+        if (stop) sendMessageSafe({ stop: true });
+        await commitState();
+    }
+
+    function trackFromMessage(message) {
+        return sanitizeTrack({ ...message, assetKey: toAssetKey(message.assetKey) });
+    }
+
+    function isQueueIndex(value) {
+        return Number.isInteger(value) && value >= 0 && value < state.queue.length;
+    }
+
+    bg.getStateSnapshot = getStateSnapshot;
+
+    bg.handlePlayDisc = async function handlePlayDisc(message) {
+        const track = trackFromMessage(message);
+        if (track) {
+            // Restarting the current disc doesn't add it to the history.
+            await playTrack(track, { pushCurrentToHistory: !isCurrent(track.discId) });
+        }
     };
 
     bg.handleQueueDisc = async function handleQueueDisc(message) {
-        const track = resolveRequestedTrack(
-            message,
-            'Select your Minecraft assets folder before adding to the queue.'
-        );
-        if (!track) {
+        const track = trackFromMessage(message);
+        if (!track) return;
+        if (!getSources(track).length) {
+            notifyStatus(`Unable to load audio for ${track.discId}.`, 'error');
             return;
         }
 
-        bg.playbackState.queue.push(track);
-        if (!bg.playbackState.currentTrack
-            && await bg.playTrack(bg.playbackState.queue.shift(), { pushCurrentToHistory: false })) {
-            return;
+        state.queue.push(track);
+        if (state.currentTrack) {
+            await commitState();
+        } else {
+            await advanceQueue();
         }
-
-        await bg.persistState();
-        bg.broadcastState();
     };
 
-    bg.handleRemoveFromQueue = async function handleRemoveFromQueue(index) {
-        if (!Number.isInteger(index) || index < 0 || index >= bg.playbackState.queue.length) {
-            return;
-        }
-
-        bg.playbackState.queue.splice(index, 1);
-        await bg.persistState();
-        bg.broadcastState();
+    bg.handleRemoveFromQueue = async function handleRemoveFromQueue({ index }) {
+        if (!isQueueIndex(index)) return;
+        state.queue.splice(index, 1);
+        await commitState();
     };
 
-    bg.handleReorderQueue = async function handleReorderQueue(fromIndex, toIndex) {
-        const length = bg.playbackState.queue.length;
-        if (!Number.isInteger(fromIndex) || !Number.isInteger(toIndex)
-            || fromIndex === toIndex
-            || fromIndex < 0 || fromIndex >= length
-            || toIndex < 0 || toIndex >= length) {
-            return;
-        }
-
-        const [moved] = bg.playbackState.queue.splice(fromIndex, 1);
-        bg.playbackState.queue.splice(toIndex, 0, moved);
-        await bg.persistState();
-        bg.broadcastState();
+    bg.handleReorderQueue = async function handleReorderQueue({ fromIndex, toIndex }) {
+        if (!isQueueIndex(fromIndex) || !isQueueIndex(toIndex) || fromIndex === toIndex) return;
+        state.queue.splice(toIndex, 0, ...state.queue.splice(fromIndex, 1));
+        await commitState();
     };
 
     bg.handleSkipNext = async function handleSkipNext() {
-        if (bg.playbackState.currentTrack || bg.playbackState.queue.length) {
-            await bg.advanceQueue({ shouldStopCurrent: true });
+        if (state.currentTrack || state.queue.length) {
+            await advanceQueue({ stop: true });
         }
     };
 
+    // The current track goes back to the head of the queue.
     bg.handleSkipPrevious = async function handleSkipPrevious() {
-        if (!bg.playbackState.history.length) {
-            return;
-        }
+        const previous = state.history.pop();
+        if (!previous) return;
 
-        const previousTrack = sanitizeTrack(bg.playbackState.history.pop());
-        const currentCopy = previousTrack ? sanitizeTrack(bg.playbackState.currentTrack) : null;
-        if (currentCopy) {
-            bg.playbackState.queue.unshift(currentCopy);
-        }
+        const current = state.currentTrack;
+        if (current) state.queue.unshift(current);
+        if (await playTrack(previous, { pushCurrentToHistory: false })) return;
 
-        if (previousTrack && await bg.playTrack(previousTrack, { pushCurrentToHistory: false })) {
-            return;
-        }
-
-        if (currentCopy) {
-            bg.playbackState.queue.shift();
-        }
-        if (previousTrack) {
-            bg.playbackState.history.push(previousTrack);
-        }
-
-        await bg.persistState();
-        bg.broadcastState();
+        if (current) state.queue.shift();
+        state.history.push(previous);
+        await commitState();
     };
 
     bg.handleClearQueue = async function handleClearQueue() {
-        if (!bg.playbackState.queue.length) {
-            return;
+        if (!state.queue.length) return;
+        state.queue = [];
+        await commitState();
+    };
+
+    bg.handleControl = async function handleControl({ command, value }) {
+        if (command === 'toggle') {
+            if (!state.currentTrack) return;
+            if (await isTrackLoaded()) {
+                sendMessageSafe({ toggle: true });
+            } else {
+                await resumeCurrentTrack();
+            }
+        } else if (command === 'seekRelative' || command === 'seekTo') {
+            sendMessageSafe({ [command]: value });
         }
-
-        bg.playbackState.queue = [];
-        await bg.persistState();
-        bg.broadcastState();
     };
 
-    bg.handleProgressUpdate = function handleProgressUpdate(message) {
-        if (message.discId !== bg.playbackState.currentTrack?.discId) return;
-        const { currentTime = 0, duration = 0, isPlaying = false } = message;
-        bg.playbackState.progress = { currentTime, duration, isPlaying };
-        bg.hasActiveAudioSession = true;
+    bg.handleSetVolume = async function handleSetVolume({ volume }) {
+        const level = clampVolume(volume);
+        if (level === volumeLevel) return;
+        const wasMuted = volumeLevel === 0;
+        volumeLevel = level;
+        chrome.storage.local.set({ volumeLevel: level }).catch(() => {});
+        broadcastState();
+
+        // A track muted for 30 seconds lost its offscreen document.
+        if (wasMuted && state.progress.isPlaying && !(await isTrackLoaded())) {
+            await resumeCurrentTrack();
+        } else {
+            sendMessageSafe({ setVolume: level });
+        }
     };
 
-    bg.handlePlaybackStopped = function handlePlaybackStopped(message) {
-        if (message.discId !== bg.playbackState.currentTrack?.discId) return;
-        const reason = message.reason || 'stopped';
+    bg.handleProgressUpdate = function handleProgressUpdate({ discId, currentTime = 0, duration = 0, isPlaying = false }) {
+        if (!isCurrent(discId)) return;
+        state.progress = { currentTime, duration, isPlaying };
+        hasActiveAudioSession = true;
+        if (!isPlaying || currentTime <= 0) return;
 
-        if (reason === 'error') {
-            bg.consecutiveStreamErrors += 1;
-
-            const current = bg.playbackState.currentTrack;
-            const isStream = Boolean(current && isRemoteSource(current.objectUrl));
-            track('playback_failed', {
-                track: current?.discId || 'unknown',
-                source: isStream ? 'stream' : 'local',
-                reason: 'audio_error',
-                has_fallback: Boolean(isStream && current.streamFallbacks?.length)
+        consecutiveErrors = 0;
+        if (failedHost) {
+            const url = currentSources[currentAttempt - 1]?.source;
+            trackEvent('playback_recovered', {
+                track: discId,
+                url,
+                host: sourceHost(url) || 'unknown',
+                attempt: currentAttempt,
+                failed_host: failedHost
             });
-
-            if (isStream) {
-                const remaining = current.streamFallbacks ? current.streamFallbacks.slice() : [];
-
-                if (remaining.length) {
-                    const nextSource = remaining.shift();
-                    bg.playbackState.currentTrack = {
-                        discId: current.discId,
-                        assetKey: current.assetKey,
-                        objectUrl: nextSource,
-                        isStream: true
-                    };
-                    if (remaining.length) {
-                        bg.playbackState.currentTrack.streamFallbacks = remaining;
-                    }
-                    bg.playTrack(bg.playbackState.currentTrack, { pushCurrentToHistory: false }).catch(() => {});
-                    return;
-                }
-
-                bg.notifyAssetsIssue('Streaming is unavailable right now.', {
-                    level: 'warning',
-                    discId: current.discId
-                });
-            }
-
-            if (bg.consecutiveStreamErrors >= MAX_CONSECUTIVE_ERRORS) {
-                bg.consecutiveStreamErrors = 0;
-                bg.notifyAssetsIssue(
-                    'Multiple tracks failed to play. Check your connection or try local assets.',
-                    { level: 'warning' }
-                );
-                bg.playbackState.progress = resetProgress();
-                bg.hasActiveAudioSession = false;
-                bg.persistState().then(() => bg.broadcastState()).catch(() => {});
-                return;
-            }
-
-            const failedTrack = bg.playbackState.currentTrack;
-            setTimeout(() => {
-                // A user may already have selected a working track during the
-                // error delay. Never let an old failure skip that newer choice.
-                if (bg.playbackState.currentTrack === failedTrack) {
-                    bg.advanceQueue({ shouldStopCurrent: false }).catch(() => {});
-                }
-            }, ERROR_ADVANCE_DELAY_MS);
-            return;
+            failedHost = null;
         }
-
-        if (reason === 'ended') {
-            bg.consecutiveStreamErrors = 0;
-            bg.advanceQueue({ shouldStopCurrent: false }).catch(() => {});
-            return;
-        }
-
-        bg.consecutiveStreamErrors = 0;
-        bg.playbackState.progress = {
-            currentTime: 0,
-            duration: bg.playbackState.progress.duration,
-            isPlaying: false
-        };
-        bg.hasActiveAudioSession = false;
-        bg.persistState().then(() => bg.broadcastState()).catch(() => {});
     };
 
-    bg.stateReady = bg.loadStateFromStorage();
+    function describePlaybackFailure(track, message) {
+        const url = currentSources[currentAttempt - 1]?.source;
+        const isStream = isRemoteSource(url);
+        const properties = {
+            track: track.discId,
+            source: isStream ? 'stream' : 'local',
+            reason: 'audio_error',
+            has_fallback: currentSources.length > currentAttempt,
+            error_kind: typeof message.errorKind === 'string' ? message.errorKind : 'unknown'
+        };
+        if (isStream) {
+            Object.assign(properties, { url, host: sourceHost(url) || 'unknown', attempt: currentAttempt });
+        }
+        if (Number.isFinite(message.errorCode)) {
+            properties.error_code = message.errorCode;
+        }
+        if (typeof message.errorName === 'string') {
+            properties.error_name = message.errorName;
+        }
+        if (typeof message.errorMessage === 'string') {
+            properties.error_message = message.errorMessage.slice(0, 200);
+        }
+        return properties;
+    }
+
+    // The offscreen player reports a track that ended or failed. A track it
+    // stopped on request is already handled by the command that stopped it.
+    bg.handlePlaybackStopped = function handlePlaybackStopped(message) {
+        if (!isCurrent(message.discId)) return;
+
+        if (message.reason === 'ended') {
+            advanceQueue().catch(() => {});
+            return;
+        }
+        if (message.reason !== 'error') return;
+
+        const track = state.currentTrack;
+        const failure = describePlaybackFailure(track, message);
+        trackEvent('playback_failed', failure);
+
+        if (failure.has_fallback) {
+            failedHost = failedHost || failure.host || 'local';
+            playSource(currentAttempt + 1).catch(() => {});
+            return;
+        }
+
+        if (failure.source === 'stream') {
+            notifyStatus('Streaming is unavailable right now.', 'warning');
+        }
+
+        failedHost = null;
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+            consecutiveErrors = 0;
+            notifyStatus('Multiple tracks failed to play. Check your connection or try local assets.', 'warning');
+            state.progress = resetProgress();
+            hasActiveAudioSession = false;
+            commitState();
+            return;
+        }
+
+        // A track picked during the delay replaces the failed one, and the
+        // queue stays where it is.
+        setTimeout(() => {
+            if (state.currentTrack === track) advanceQueue().catch(() => {});
+        }, ERROR_ADVANCE_DELAY_MS);
+    };
+
+    bg.stateReady = loadState();
 })();

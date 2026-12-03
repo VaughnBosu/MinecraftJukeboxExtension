@@ -1,280 +1,247 @@
+// The offscreen document that plays the audio, so music keeps playing after
+// the popup closes. It plays what the background sends and reports progress,
+// and each track that ends or fails, back to it.
 (() => {
-    const shared = globalThis.MinecraftJukeboxShared;
-    const { clampVolume, isRemoteSource, readBlobFromCache, sendMessageSafe } = shared;
+    const { clampVolume, isRemoteSource, readBlobFromCache, sendMessageSafe } = globalThis.MinecraftJukeboxShared;
 
     const PROGRESS_THROTTLE_MS = 1000;
+    // A stream that can't start playing within this much time unpaused counts
+    // as failed, so the background moves on to the track's next source.
+    const STREAM_LOAD_TIMEOUT_MS = 15000;
+    const MEDIA_ERROR_NAMES = {
+        1: 'MEDIA_ERR_ABORTED',
+        2: 'MEDIA_ERR_NETWORK',
+        3: 'MEDIA_ERR_DECODE',
+        4: 'MEDIA_ERR_SRC_NOT_SUPPORTED'
+    };
 
-    let currentlyPlayingAudio = null;
+    let currentAudio = null;
     let currentDiscId = null;
     let currentVolume = 1;
-    let audioContext = null;
-    let gainNode = null;
-    let sourceNode = null;
     let currentBlobUrl = null;
     let lastProgressSentAt = 0;
+    let latestPlayRequest = 0;
+
+    function getDuration(audio) {
+        const duration = audio?.duration;
+        return Number.isFinite(duration) && duration > 0 ? duration : 0;
+    }
 
     function sendProgressUpdate() {
-        const audio = currentlyPlayingAudio;
+        lastProgressSentAt = Date.now();
         sendMessageSafe({
             type: 'progress',
-            currentTime: audio ? audio.currentTime : 0,
-            duration: getDuration(audio),
-            isPlaying: Boolean(audio && !audio.paused),
+            currentTime: currentAudio ? currentAudio.currentTime : 0,
+            duration: getDuration(currentAudio),
+            isPlaying: Boolean(currentAudio && !currentAudio.paused),
             discId: currentDiscId || undefined
         });
     }
 
     function throttledProgressUpdate() {
-        const now = Date.now();
-        if (now - lastProgressSentAt < PROGRESS_THROTTLE_MS) {
-            return;
+        if (Date.now() - lastProgressSentAt >= PROGRESS_THROTTLE_MS) {
+            sendProgressUpdate();
+        }
+    }
+
+    function notifyTrackStopped(reason, details = {}) {
+        sendMessageSafe({ type: 'playbackStopped', reason, discId: currentDiscId, ...details });
+        currentDiscId = null;
+    }
+
+    function describeFailure(audio, kind, error) {
+        const mediaError = audio?.error;
+        const details = { errorKind: kind };
+        if (mediaError) {
+            details.errorCode = mediaError.code;
+            details.errorName = MEDIA_ERROR_NAMES[mediaError.code];
+        }
+        if (error instanceof Error) {
+            details.errorName = error.name;
         }
 
-        lastProgressSentAt = now;
-        sendProgressUpdate();
+        const message = mediaError?.message || (error instanceof Error ? error.message : '');
+        if (message) {
+            details.errorMessage = message;
+        }
+        return details;
     }
 
-    function immediateProgressUpdate() {
-        lastProgressSentAt = Date.now();
-        sendProgressUpdate();
-    }
-
-    function attachAudioHandlers(audio) {
-        audio.addEventListener('timeupdate', throttledProgressUpdate);
-        audio.addEventListener('play', immediateProgressUpdate);
-        audio.addEventListener('pause', immediateProgressUpdate);
-        audio.addEventListener('loadedmetadata', immediateProgressUpdate);
-        audio.addEventListener('ended', handleEnded);
-    }
-
-    function detachAudioHandlers(audio) {
-        audio.removeEventListener('timeupdate', throttledProgressUpdate);
-        audio.removeEventListener('play', immediateProgressUpdate);
-        audio.removeEventListener('pause', immediateProgressUpdate);
-        audio.removeEventListener('loadedmetadata', immediateProgressUpdate);
-        audio.removeEventListener('ended', handleEnded);
-    }
-
-    function revokeCurrentBlobUrl() {
+    // Stops the current element for good. Dropping its source also ends any
+    // download in progress, so a slow stream can't start playing later over
+    // whatever plays next. Events from a released element are ignored.
+    function releaseAudio() {
+        const audio = currentAudio;
+        currentAudio = null;
+        if (audio) {
+            audio.pause();
+            audio.removeAttribute('src');
+            audio.load();
+        }
         if (currentBlobUrl) {
             URL.revokeObjectURL(currentBlobUrl);
             currentBlobUrl = null;
         }
     }
 
-    function getDuration(audio) {
-        if (!audio) {
-            return 0;
+    function failPlayback(audio, kind, error = null) {
+        if (audio !== currentAudio) {
+            return;
         }
 
-        const { duration } = audio;
-        return Number.isFinite(duration) && duration > 0 ? duration : 0;
+        // Read the error before releasing: load() clears audio.error.
+        const details = describeFailure(audio, kind, error);
+        console.error('[MinecraftJukebox Offscreen] Playback failed for', currentDiscId, details);
+        notifyTrackStopped('error', details);
+        releaseAudio();
     }
 
-    function clampToDuration(time, audio) {
-        const duration = getDuration(audio);
-        const lowerBounded = Math.max(time, 0);
-        return duration === 0 ? lowerBounded : Math.min(lowerBounded, duration);
+    function handleEnded() {
+        sendProgressUpdate();
+        releaseAudio();
+        notifyTrackStopped('ended');
     }
 
-    function notifyTrackStopped(reason = 'stopped') {
-        sendMessageSafe({ type: 'playbackStopped', reason, discId: currentDiscId });
-        currentDiscId = null;
+    function watchAudio(audio) {
+        const on = (type, handler) => audio.addEventListener(type, () => {
+            if (audio === currentAudio) handler();
+        });
+        on('timeupdate', throttledProgressUpdate);
+        on('play', sendProgressUpdate);
+        on('pause', sendProgressUpdate);
+        on('loadedmetadata', sendProgressUpdate);
+        on('ended', handleEnded);
+        on('error', () => failPlayback(audio, 'media_error'));
     }
 
-    function ensureAudioGraph(audio) {
-        if (!audioContext) {
-            audioContext = new AudioContext();
-            gainNode = audioContext.createGain();
-            gainNode.gain.value = currentVolume;
-            gainNode.connect(audioContext.destination);
-        }
-
-        if (sourceNode) {
-            sourceNode.disconnect();
-        }
-
-        sourceNode = audioContext.createMediaElementSource(audio);
-        sourceNode.connect(gainNode);
+    function watchLoadTime(audio) {
+        let timer = null;
+        const stopTimer = () => clearTimeout(timer);
+        audio.addEventListener('play', () => {
+            stopTimer();
+            if (audio.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+                timer = setTimeout(() => failPlayback(audio, 'timeout'), STREAM_LOAD_TIMEOUT_MS);
+            }
+        });
+        audio.addEventListener('pause', stopTimer);
+        audio.addEventListener('canplay', stopTimer);
     }
 
-    async function resolvePlayableSource({ source, cacheKey }) {
-        if (source) {
-            return source;
-        }
+    function startPlayback(audio) {
+        audio.play().catch(error => {
+            // Pausing or switching tracks interrupts play(). That isn't a failure.
+            if (error?.name !== 'AbortError') {
+                failPlayback(audio, 'play_rejected', error);
+            }
+        });
+    }
 
-        if (typeof cacheKey === 'string') {
-            const cachedBlob = await readBlobFromCache(cacheKey).catch(() => null);
-            if (cachedBlob) {
-                currentBlobUrl = URL.createObjectURL(cachedBlob);
-                return currentBlobUrl;
+    // Plays the stream at `source`, or else the uploaded disc stored in
+    // IndexedDB under `cacheKey`, from `startTime` seconds in.
+    async function playAudio({ source, volume, discId, cacheKey, startTime }) {
+        const request = ++latestPlayRequest;
+        releaseAudio();
+        currentDiscId = discId;
+        currentVolume = clampVolume(volume);
+
+        let src = typeof source === 'string' ? source : null;
+        if (!src && typeof cacheKey === 'string') {
+            const blob = await readBlobFromCache(cacheKey).catch(() => null);
+            if (request !== latestPlayRequest) {
+                // A newer play command took over during the lookup.
+                return;
+            }
+            if (blob) {
+                src = currentBlobUrl = URL.createObjectURL(blob);
             }
         }
 
-        return null;
-    }
-
-    async function playAudio({ source, volume = 1, discId, cacheKey }) {
-        if (currentlyPlayingAudio) {
-            detachAudioHandlers(currentlyPlayingAudio);
-            currentlyPlayingAudio.pause();
-        }
-
-        revokeCurrentBlobUrl();
-        currentDiscId = discId;
-
-        const resolvedSource = await resolvePlayableSource({ source, cacheKey });
-        if (!resolvedSource) {
-            notifyTrackStopped('error');
+        if (!src) {
+            notifyTrackStopped('error', { errorKind: 'no_source' });
             return;
         }
 
         const audio = new Audio();
         audio.preload = 'auto';
-        if (isRemoteSource(resolvedSource)) {
-            audio.crossOrigin = 'anonymous';
+        audio.volume = currentVolume;
+        watchAudio(audio);
+        if (isRemoteSource(src)) watchLoadTime(audio);
+        if (startTime > 0) {
+            audio.addEventListener('loadedmetadata', () => {
+                audio.currentTime = startTime;
+            }, { once: true });
         }
-        audio.src = resolvedSource;
-        currentVolume = clampVolume(volume);
-
-        attachAudioHandlers(audio);
-
-        let errorHandled = false;
-        const handleError = event => {
-            if (errorHandled || currentlyPlayingAudio !== audio) {
-                return;
-            }
-
-            errorHandled = true;
-            console.error('[MinecraftJukebox Offscreen] Audio error for', discId, event?.error || event);
-            notifyTrackStopped('error');
-            detachAudioHandlers(audio);
-            currentlyPlayingAudio = null;
-            revokeCurrentBlobUrl();
-        };
-        audio.addEventListener('error', handleError);
-
-        currentlyPlayingAudio = audio;
-        currentDiscId = discId;
-
-        ensureAudioGraph(audio);
-        gainNode.gain.value = currentVolume;
-        if (audioContext.state === 'suspended') {
-            audioContext.resume().catch(() => {});
-        }
+        currentAudio = audio;
+        audio.src = src;
 
         sendProgressUpdate();
-
-        audio.play().then(sendProgressUpdate).catch(handleError);
-    }
-
-    function setVolume(volume) {
-        currentVolume = clampVolume(volume);
-        if (gainNode) {
-            gainNode.gain.value = currentVolume;
-        }
-    }
-
-    function pauseAudio() {
-        if (!currentlyPlayingAudio) {
-            return;
-        }
-
-        currentlyPlayingAudio.pause();
-        sendProgressUpdate();
-    }
-
-    function resumeAudio() {
-        if (!currentlyPlayingAudio) {
-            return;
-        }
-
-        const audio = currentlyPlayingAudio;
-        audio.play().then(sendProgressUpdate).catch(() => {
-            if (currentlyPlayingAudio !== audio) return;
-            notifyTrackStopped('error');
-            detachAudioHandlers(audio);
-            currentlyPlayingAudio = null;
-        });
+        startPlayback(audio);
     }
 
     function togglePlayback() {
-        if (!currentlyPlayingAudio) {
+        if (!currentAudio) {
             return;
         }
 
-        if (currentlyPlayingAudio.paused) {
-            resumeAudio();
+        if (currentAudio.paused) {
+            startPlayback(currentAudio);
         } else {
-            pauseAudio();
+            currentAudio.pause();
         }
     }
 
     function stopAudio() {
-        if (!currentlyPlayingAudio) {
+        // Also cancels a play command still looking up its file.
+        latestPlayRequest += 1;
+        if (!currentAudio) {
             return;
         }
 
-        const audio = currentlyPlayingAudio;
-        audio.pause();
-        audio.currentTime = 0;
-        sendProgressUpdate();
-        detachAudioHandlers(audio);
-        currentlyPlayingAudio = null;
-        revokeCurrentBlobUrl();
+        releaseAudio();
         notifyTrackStopped('stopped');
     }
 
-    function seekRelative(offset) {
-        if (!currentlyPlayingAudio) {
-            return;
-        }
-
-        const audio = currentlyPlayingAudio;
-        audio.currentTime = clampToDuration(audio.currentTime + offset, audio);
-        sendProgressUpdate();
-    }
-
     function seekTo(time) {
-        if (!currentlyPlayingAudio || !Number.isFinite(time)) {
+        if (!currentAudio || !Number.isFinite(time)) {
             return;
         }
 
-        const audio = currentlyPlayingAudio;
-        audio.currentTime = clampToDuration(time, audio);
+        const duration = getDuration(currentAudio);
+        currentAudio.currentTime = Math.max(0, duration ? Math.min(time, duration) : time);
         sendProgressUpdate();
     }
 
-    function handleEnded() {
-        sendProgressUpdate();
-        if (currentlyPlayingAudio) {
-            detachAudioHandlers(currentlyPlayingAudio);
-            currentlyPlayingAudio = null;
+    function setVolume(volume) {
+        currentVolume = clampVolume(volume);
+        if (currentAudio) {
+            currentAudio.volume = currentVolume;
         }
-        revokeCurrentBlobUrl();
-        notifyTrackStopped('ended');
     }
 
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (msg.play) {
-            // Acknowledge setup after a local blob lookup finishes so a newer
-            // play command cannot overtake it. Buffering continues independently.
+            // Reply once a local file lookup finishes, so the background can't
+            // send a newer play command that overtakes it. Buffering continues
+            // after the reply.
             playAudio(msg.play).then(() => sendResponse({ ok: true }), error => {
                 console.error('[MinecraftJukebox Offscreen] Failed to prepare audio', error);
-                notifyTrackStopped('error');
+                notifyTrackStopped('error', describeFailure(null, 'setup_failed', error));
                 sendResponse({ ok: false });
             });
             return true;
-        } else if (msg.toggle) {
+        }
+
+        if (msg.toggle) {
             togglePlayback();
         } else if (msg.stop) {
             stopAudio();
         } else if (typeof msg.seekRelative === 'number') {
-            seekRelative(msg.seekRelative);
+            seekTo((currentAudio?.currentTime ?? 0) + msg.seekRelative);
         } else if (typeof msg.seekTo === 'number') {
             seekTo(msg.seekTo);
         } else if (typeof msg.setVolume === 'number') {
             setVolume(msg.setVolume);
         }
+        return false;
     });
 })();

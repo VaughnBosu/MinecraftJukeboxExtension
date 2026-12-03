@@ -15,13 +15,11 @@ async function expandLibraries(page) {
 }
 
 async function expectArtwork(page) {
-    await expect(page.locator('#discs .disc-image')).toHaveCount(21);
+    await expect(page.locator('#discs .disc-image')).toHaveCount(23);
     await expect.poll(() => page.locator('.disc-image').evaluateAll(images => images.every(image => {
         const bounds = image.getBoundingClientRect();
         return image.complete && image.naturalWidth > 0 && bounds.width > 0 && bounds.height > 0;
     }))).toBe(true);
-    // Local-only tracks should stay recognizable in their original colors.
-    await expect(page.locator('#discs .disc.disabled').first()).toHaveCSS('filter', 'none');
 }
 
 async function expectNoHorizontalOverflow(page) {
